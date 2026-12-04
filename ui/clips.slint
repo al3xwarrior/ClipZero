@@ -14,8 +14,13 @@ export struct ClipRow {
 }
 
 export global ClipActions {
+    // In ClipZero's player.
+    callback play(string);
+    // In the default app for .mp4 files.
     callback open(string);
     callback show-in-folder(string);
+    // To every enabled cloud provider.
+    callback upload(string);
     callback rename(string, string);
     callback delete(string);
 }
@@ -51,8 +56,8 @@ export component ClipCard inherits Rectangle {
     border-color: Theme.border;
     accessible-role: button;
     accessible-label: data.title + ", " + data.duration + ", " + data.subtitle;
-    accessible-action-default => { ClipActions.open(data.path); }
-    touch := TouchArea { mouse-cursor: pointer; clicked => { ClipActions.open(root.data.path); } }
+    accessible-action-default => { ClipActions.play(data.path); }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { ClipActions.play(root.data.path); } }
     Rectangle {
         x: 0;
         y: 0;
@@ -103,9 +108,9 @@ export component ClipCard inherits Rectangle {
         }
     }
     menu := PopupWindow {
-        x: root.width - 200px;
+        x: root.width - 216px;
         y: root.height - 14px;
-        width: 196px;
+        width: 212px;
         Rectangle {
             background: #202020;
             border-radius: 8px;
@@ -115,7 +120,9 @@ export component ClipCard inherits Rectangle {
             drop-shadow-color: #00000080;
             VerticalLayout {
                 padding: 4px;
-                MenuItem { text: "Open"; icon: Icons.play; clicked => { ClipActions.open(root.data.path); menu.close(); } }
+                MenuItem { text: "Play"; icon: Icons.play; clicked => { ClipActions.play(root.data.path); menu.close(); } }
+                MenuItem { text: "Open in default player"; icon: Icons.open; clicked => { ClipActions.open(root.data.path); menu.close(); } }
+                MenuItem { text: "Upload"; icon: Icons.cloud; clicked => { ClipActions.upload(root.data.path); menu.close(); } }
                 MenuItem { text: "Show in folder"; icon: Icons.folder; clicked => { ClipActions.show-in-folder(root.data.path); menu.close(); } }
                 MenuItem { text: "Rename…"; icon: Icons.pencil; clicked => { root.request-rename(root.data); menu.close(); } }
                 MenuItem { text: "Move to Recycle Bin"; icon: Icons.trash; danger: true; clicked => { ClipActions.delete(root.data.path); menu.close(); } }

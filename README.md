@@ -8,12 +8,14 @@ Record in the background, press a hotkey, keep the last few seconds of gameplay.
 **No ads. No subscriptions. No watermarks. No accounts. No telemetry. No hosted backend.**
 Your clips stay on your machine, or go to storage *you* own.
 
-> **Status: early development (milestones 1–6 of 10 done).** ClipZero runs in
+> **Status: early development (milestones 1–8 of 10 done).** ClipZero runs in
 > the system tray, detects games, keeps a replay buffer with game audio
 > (and optionally your microphone) and saves clips on a hotkey. The main window
-> has a clip library, game list, settings and storage overview. Clips open in
-> your default video player; built-in playback, trimming and cloud uploads are
-> not done yet. See [DEVELOPMENT.md](DEVELOPMENT.md) for exactly what works.
+> has a clip library with a built-in player and lossless trimming, a game list,
+> settings, and uploads to your own S3-compatible storage (AWS S3, Cloudflare R2,
+> Backblaze B2…) or Google Drive. Google Drive is not yet tested against Google
+> itself, and there is no installer yet. See [DEVELOPMENT.md](DEVELOPMENT.md)
+> for exactly what works.
 
 ![UI concept](docs/ui-concept.webp)
 
@@ -32,18 +34,45 @@ The window has five pages:
 
 - **Home**: recording status, Quick Clip, totals and your most recent clips.
 - **Library**: every clip with its thumbnail. Search, filter by game and date,
-  sort, and use each clip's ⋮ menu to open it, show it in its folder, rename it,
-  or move it to the Recycle Bin. Clicking a clip opens it in your default player.
+  sort, and use each clip's ⋮ menu to play it, open it in your default player,
+  upload it, show it in its folder, rename it, or move it to the Recycle Bin.
+  Clicking a clip plays it in ClipZero: seek, mute the game or mic track, and
+  set start/end marks (or press I and O) to *Save trimmed copy*. Trimming copies
+  the selection without re-encoding, starting at the keyframe at or before the
+  start mark (at most 1 s earlier); the original is kept.
 - **Games**: the games ClipZero records. Turn any of them off, or *Add game…*
   to pick any `.exe`.
 - **Settings**: resolution, frame rate, clip length, bitrate, encoder, capture
   mode, audio tracks and devices, the Quick Clip hotkey, startup, notifications,
   clips folder.
-- **Storage**: space used by clips, per game, and free space on the drive.
+- **Storage**: space used by clips, per game, and free space on the drive;
+  your storage providers, the upload queue and upload settings (see below).
 
-Right-click the tray icon for: open, save clip, pause/resume, open clips folder,
+Home also has Pause/Resume. Right-click the tray icon for: open, save clip, pause/resume, open clips folder,
 settings, launch on Windows startup, and exit. With *Launch on Windows startup*
 on, ClipZero starts in the tray without opening its window.
+
+### Uploading to your own storage
+
+ClipZero has no server of its own: clips go straight from your PC to storage
+you control. Add a provider on the Storage page:
+
+- **S3 / R2 / B2**: endpoint (e.g. `https://<account>.r2.cloudflarestorage.com`,
+  `https://s3.us-west-004.backblazeb2.com` or `https://s3.eu-central-1.amazonaws.com`), region (optional, read from the endpoint), bucket,
+  access key ID and secret, optional folder and public URL. *Test* checks the
+  keys with a small write and delete. Links are presigned and expire after 7 days,
+  unless you set a public URL (e.g. an R2 custom domain).
+- **Google Drive**: needs an OAuth client (desktop app type) from your own
+  Google Cloud project, unless your build has one built in. Sign in opens your
+  browser; ClipZero only gets access to files it creates (`drive.file`) and
+  uploads into a *ClipZero* folder. Optionally makes links viewable by anyone
+  with the link.
+
+Secrets and tokens are kept in Windows Credential Manager, never in
+`settings.json`. Upload any clip from its menu or the player, or turn on
+*Auto-upload new clips*. *Delete after upload* moves the local file to the
+Recycle Bin once every enabled provider has it. Uploads wait on metered
+connections unless you allow them, survive restarts, and resume where possible.
 
 ### Settings file
 
@@ -68,12 +97,15 @@ ClipZero is not running:
 | `detect_games` | `true` | Turn automatic recording off |
 | `custom_games` | `[]` | Games to add, e.g. `[{"name": "My Game", "exe": "mygame.exe"}]` |
 | `excluded_games` | `[]` | Executables never to record, e.g. `["javaw.exe"]` |
+| `providers` | `[]` | Storage providers (edit them on the Storage page; secrets are not stored here) |
+| `auto_upload` / `delete_after_upload` / `upload_on_metered` | `false` | Upload settings |
 
 The built-in game list is [src/games.json](src/games.json); additions welcome.
 Recording changes apply from the next game session; everything else applies immediately.
 
 The clip library index (`%APPDATA%\ClipZero\library.db`, SQLite) is only a
-cache: the clips folder is the source of truth and is rescanned whenever the
+cache: the clips folder is the source of truth (the upload queue is in
+`uploads.db` next to it) and is rescanned whenever the
 window opens. Thumbnails come from Windows' own thumbnail cache.
 
 ## How it records
@@ -93,7 +125,7 @@ changes and process-exit notifications; nothing polls.
 
 ## Requirements
 
-- Windows 10 2004+ or Windows 11, 64-bit (so far only tested on Windows 11)
+- Windows 10 2004+ or Windows 11, 64-bit (so far only tested on Windows 11; on Windows 10 a yellow capture border may show)
 - A GPU with a hardware H.264 encoder (NVIDIA GTX 600+, AMD GCN+, Intel 4th gen+ / Arc)
 
 ## Building from source
@@ -112,6 +144,8 @@ changes and process-exit notifications; nothing polls.
    cargo build --release
    cargo test
    ```
+   To build in a Google OAuth client, set `CLIPZERO_GOOGLE_CLIENT_ID` and
+   `CLIPZERO_GOOGLE_CLIENT_SECRET` when building.
    This produces `target\release\clipzero.exe` (the tray app) and
    `target\release\clipzero-record.exe` (a command-line recorder for testing).
 

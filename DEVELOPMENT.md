@@ -13,9 +13,9 @@ Update it in the same commit as the change it describes.
 | 4 | Automatic game detection + window capture | **Done** |
 | 5 | System tray, background operation, autostart, notifications | **Done** |
 | 6 | Desktop UI (Slint) and clip library (SQLite, thumbnails) | **Done** |
-| 7 | Playback and trimming | Next |
-| 8 | Storage providers (local, S3-compatible/R2/B2, Google Drive) | Planned |
-| 9 | Performance optimization and compatibility testing | Planned |
+| 7 | Playback and trimming | **Done** |
+| 8 | Storage providers (local, S3-compatible/R2/B2, Google Drive) | **Done** (Google Drive not yet verified against Google, see Verification) |
+| 9 | Performance optimization and compatibility testing | In progress |
 | 10 | Windows installer and release builds | Planned |
 
 ## What works today
@@ -24,10 +24,12 @@ Update it in the same commit as the change it describes.
 - Single instance. A second launch tells the running one to open its window, then exits. A manual launch opens the window; autostart (`--background`) does not.
 - **Main window** (Slint, software renderer), styled after `docs/ui-concept.webp`. It is created when opened and dropped when closed, so a closed window costs no rendering and its memory is freed; ClipZero keeps running in the tray (a one-time notification says so). One event loop (Slint's) also dispatches the tray window's messages, so nothing else changed in the app's threading. Pages:
   - **Home**: recording pill with elapsed time, Quick Clip, totals (clips, size, length, quality) and the two newest rows of clips.
-  - **Library**: all clips with thumbnails, title, age, size, length. Search (title or game), filter by game and age, sort by date/size/length. Per-clip menu: open (default player), show in folder, rename, move to Recycle Bin. The grid is a virtualized list of rows: only visible cards are built, and thumbnails load on demand into a 120-entry LRU cache.
+  - **Library**: all clips with thumbnails, title, age, size, length. Search (title or game), filter by game and age, sort by date/size/length. Clicking a card plays it in the app. Per-clip menu: play, open in default player, upload, show in folder, rename, move to Recycle Bin. The grid is a virtualized list of rows: only visible cards are built, and thumbnails load on demand into a 120-entry LRU cache.
   - **Games**: built-in and custom games with an on/off switch each (off = `excluded_games`); *Add game…* picks an `.exe` and names it from its version info.
   - **Settings**: recording (resolution, fps, clip length with its RAM estimate, bitrate, encoder from the installed hardware H.264 MFTs, capture mode), audio (tracks on/off, output and microphone device), game detection, Quick Clip hotkey (press-to-record, with the global hotkey suspended while recording it), startup, notifications, clips folder, About (incl. `AboutSlint`, required by Slint's royalty-free license).
-  - **Storage**: clips total, drive free space, space per game; a note that cloud uploads are not available yet.
+  - **Player** (opened from a clip): video, timeline (click or drag to seek), play/pause, ±5 s, per-track audio switches (game/mic), trim marks (buttons or I/O keys) and *Save trimmed copy*, a details card (resolution, fps, length, size, tracks, location) with upload, open externally, show in folder, Recycle Bin. Keys: Space, ←/→, I, O, Esc.
+  - **Storage**: clips total, drive free space, space per game; storage providers (add/edit/test/remove S3-compatible or Google Drive), the upload queue (progress, cancel, retry, copy link, clear finished) and upload settings (auto-upload, delete after upload, upload on metered connections).
+  - **Home** also has Pause/Resume recording.
 - **Clip library** (`src/library.rs`): a worker thread that indexes the clips folder (and its game subfolders) into SQLite (`%APPDATA%\ClipZero\library.db`). Only new or changed files (by size and mtime) have their MP4 header read; vanished files are dropped. It also renames clips and moves them to the Recycle Bin (`SHFileOperationW` + `FOF_ALLOWUNDO`). The folder is rescanned when the window opens, after each save, rename or delete, and when the clips folder changes.
 - **Thumbnails**: Windows' own thumbnails (`IShellItemImageFactory`, i.e. Explorer's thumbnail cache), fetched on a background thread.
 - **Game detection** (`src/games.rs`): a `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` hook resolves the foreground window's executable and matches it against `src/games.json` plus the user's `custom_games`, minus `excluded_games`. Optional window-title match covers generic executables such as `javaw.exe` for Minecraft. Tool windows and windows smaller than 320×240 are ignored.
@@ -40,9 +42,14 @@ Update it in the same commit as the change it describes.
 - **Settings** (`src/settings.rs`): `%APPDATA%\ClipZero\settings.json`, created with defaults on first run, written by the Settings and Games pages. Partial or old files are filled with defaults and values are clamped. A broken file is never overwritten: defaults are used and a notification explains the problem. A UTF-8 BOM is accepted.
 - **Log**: `%APPDATA%\ClipZero\clipzero.log` (local, 1 MB rollover), with session start/stop, encoder choice, warnings, saves and a diagnostics line every 60 s (CPU, RAM, dropped frames, buffer seconds/MB). Panics are logged.
 
+- **Player** (`src/player.rs`): Media Foundation source reader with its video processor (software decode, `MF_LOW_LATENCY`), RGB32 scaled to fit 1280×720 → Slint image. Every audio track is decoded to 48 kHz s16 stereo, mixed by enabled tracks and played through WASAPI shared mode; the audio position is the clock (wall clock once audio has run out or there is none). Seeks are coalesced and show the target frame even when paused. Play at the end restarts.
+- **Lossless trim** (`src/trim.rs`): copies packets from the keyframe at or before the start mark to the end mark into a new MP4 (`<name> (trimmed).mp4`, never overwriting), through the same MP4 writer as clips. It refuses files it would mangle (B-frames, audio other than 48 kHz stereo AAC) instead of writing a broken copy.
+- **Storage providers** (`src/cloud/`): S3-compatible storage (AWS S3, Cloudflare R2, Backblaze B2, MinIO…; SigV4, path-style except `*.amazonaws.com`) and Google Drive (OAuth with PKCE and a loopback redirect, scope `drive.file`, uploads into a "ClipZero" folder). HTTP is WinHTTP (system TLS, certificates and proxy), hashing is BCrypt, secrets are in Windows Credential Manager (`ClipZero/<provider id>`), never in `settings.json`.
+- **Upload queue** (`src/cloud/uploads.rs`): one worker thread, jobs in SQLite (`%APPDATA%\ClipZero\uploads.db`) so they survive restarts. S3: one PUT up to 8 MiB, multipart above (8 MiB parts; aborted on failure or cancel). Drive: resumable upload in 8 MiB chunks, resumed after an error from the last byte Google confirmed. S3 requests are tried up to 3 times on network errors, 5xx and 429 (2 s, 4 s back-off); Drive, after a network error or 5xx, waits and asks Google where to resume (up to 3 times). Links: presigned S3 URL (7 days) or a configured public URL; Drive "anyone with the link" if enabled. Metered connections pause uploads unless allowed. *Delete after upload* moves the local file to the Recycle Bin once every enabled provider has it.
+
 **`clipzero-record.exe`** (`src/bin/clipzero-record.rs`): runs one full session on the primary monitor for N seconds, prints diagnostics every second and saves the buffer. Used by `scripts/bench.ps1`.
 
-Not implemented yet (do not assume otherwise): built-in playback, trimming, cloud storage and uploads, storage limits/auto-cleanup, HEVC/AV1, pausing from the window (tray only).
+Not implemented yet (do not assume otherwise): frame-accurate trimming (cuts start at a keyframe), storage limits/auto-cleanup, a library view of cloud-only clips, HEVC/AV1, a software-encoder fallback, an installer.
 
 ## Verification
 
@@ -50,21 +57,31 @@ All on the machine below. Test content came from FFmpeg (flash + beep at the sam
 
 | Check | Result |
 |-------|--------|
-| Unit tests (`cargo test`) | 13 pass: NAL/AVCC conversion, multi-track MP4 round-trip, ring-buffer bounds (incl. empty buffer, audio before first frame, no further keyframes), audio drift correction branches, real AAC encoder frame count/timing, settings parsing (partial file, clamping, BOM, broken file untouched), hotkey parsing, game matching, library index (scan, skip broken/non-MP4 files, rename, forget deleted, folder change), clip titles/formatting, hotkey capture from key presses |
+| Unit tests (`cargo test`) | 22 pass (4 more are `#[ignore]` integration tests, below). Added in M7–M8: trim (keyframe start, 3 tracks, header duration), player PCM alignment/fit, SigV4 against AWS's documented examples, SHA-256/HMAC/base64url vectors, Credential Manager round-trip, URL splitting. Earlier: NAL/AVCC conversion, multi-track MP4 round-trip, ring-buffer bounds (incl. empty buffer, audio before first frame, no further keyframes), audio drift correction branches, real AAC encoder frame count/timing, settings parsing (partial file, clamping, BOM, broken file untouched), hotkey parsing, game matching, library index (scan, skip broken/non-MP4 files, rename, forget deleted, folder change), clip titles/formatting, hotkey capture from key presses |
 | Window, driven through UI Automation (no mouse/keyboard) | 20 checks pass: window opens on launch; game switch writes/removes the exclusion; fps dropdown and mic switch save `settings.json`; search narrows 6 → 1 and back; rename renames the file and the card; delete moves the file to the Recycle Bin and removes the card; closing destroys the window but not the app; tray Open reopens it; Exit quits |
 | Library at scale | 300 clips: first scan shown in 0.6 s, cached index in 0.3 s; only the 6 visible cards are built; 20 MB private memory with the Library open |
 | Replay length | 8 s buffer → 8.10 s clip; 10 s buffer → 10.8 s clip (always within [X, X+1 s]) |
 | Audio tracks | system track carries the test tone (−3 dB mean); mic track has room noise (−50 dB, not digital silence); no dropouts (`silencedetect`) |
 | A/V sync, monitor capture | mean −1 ms over 10 flash/beep pairs, spread ±32 ms (≈2 frames, includes ffplay's own jitter) |
 | A/V sync, window capture incl. mid-clip window resize | mean +3 ms over 11 pairs, spread −15…+17 ms |
-| App end-to-end (`scripts/smoke-app.ps1`) | detection → recording → F8 save → notification → second launch opens the window, which shows "Recording · Smoke Test" and the new clip → game exit stops recording and the window shows "Not recording" → clean shutdown via tray Exit |
+| App end-to-end (`scripts/smoke-app.ps1`) | detection → recording → F8 save → notification → second launch opens the window, which shows "Recording · Smoke Test" and the new clip → game exit stops recording and the window shows "Not recording" → clean shutdown via tray Exit. Passes again after M7–M9 (M9 run). It refuses to start while a known game is running, which ClipZero would record instead |
 | Save then Exit in the same instant | 30.7 s clip written completely, no `.part` left, decodes clean |
 | Window resize mid-recording | followed; output stays 1920×1200, window letterboxed |
 | Autostart | toggling writes/removes the HKCU Run value and updates settings |
 | Long run, bounded memory | app recording a looping 60 fps window for 3.5 min, 30 s buffer: private memory 253.9 MB at 1, 2 and 3 min (flat), buffer steady at 31.0 s / 74.6 MB, 0 of 10,801 frames dropped, CPU 0.8–1.0% |
 | All clips | decode clean with `ffmpeg -f null` |
+| Player (`plays_seeks_and_ends`, ignored test on real clips) | 2-track clip, video-only clip and the sync clip: play, seek near the end while playing, mute a track, pause 0.5 s, resume, stop at the end; frame size constant; total wall time matches (3.4–5 s for 1 s + 2 s + 0.5 s pause); player alone 5.6% CPU, 71 MB |
+| Player in the window, via UI Automation | all checks pass: timeline advances while playing, Pause button shown, two tracks listed (Game audio + Microphone), pause stops the timeline, mic can be muted, trimmed copy saved next to the clip, Back leaves the player, library lists the trimmed copy |
+| Pause/resume from the window | 3 checks pass: Pause on Home pauses (pill shows Paused), sidebar says how to resume, Resume returns to Not recording |
+| Trimmed copies (unit test) | first sample is a keyframe, 66 of 66 expected frames, all 3 tracks, movie-header duration within 20 ms of the cut (after the muxer timescale fix, ADR-16); a range past the end is refused |
+| Cloud end-to-end against a local mock (`against_mock_services`, mock with an independent SigV4 check) | S3 single and multipart upload, usage, presigned link, cancel → multipart aborted; Drive PKCE sign-in, folder creation, resume after a 503, sharing; queue auto-delete and copy link |
+| Storage page via UI Automation, against the mock S3 | 13 checks pass: wrong secret shows S3's error with a hint, test connection, provider saved to `settings.json` without its secret, secret in Credential Manager, upload from the clip menu, space used shown, copied presigned link downloads the 75 MB clip, auto-upload switch saves, remove deletes the provider and its secret |
+| Real services, fake credentials (`real_services_reject_fake_credentials`) | AWS answers `S3 error 403 InvalidAccessKeyId`, Google `invalid_client`: TLS, signing and error mapping work against the real endpoints |
+| Encoder memory and surface reuse (`memory_by_stage`, ignored test) | 300 frames of a blank texture: at most 2 frames in flight, 4 surfaces used; asserts a surface is never reused while its frame is in the encoder |
+| Frame order after the surface change (M9 smoke clip) | the flash in the test video starts every 60 frames (±1, ffplay's jitter) across the clip; the one split flash lines up with the mid-recording window resize; decodes clean |
+| Real game, under GPU load | Roblox recorded by window capture at 1920×1200 60 fps: 3,601 frames encoded, 0 dropped, 0.57% CPU, 274–286 MB private memory with a full 31 s / 74 MB buffer (window open) |
 
-**Not verified (no way to trigger here):** recovery from audio device unplug or default-device switch, recovery from GPU device loss, the forced-keyframe path (Intel honours the GOP), NVIDIA/AMD encoders, real games (anti-cheat, exclusive fullscreen), Windows 10.
+**Not verified (no way to trigger here):** recovery from audio device unplug or default-device switch, recovery from GPU device loss, the forced-keyframe path (Intel honours the GOP), NVIDIA/AMD encoders, games with anti-cheat or exclusive fullscreen, Windows 10, uploads to real S3/R2/B2 buckets with real keys, **Google Drive against Google** (needs an OAuth client and a Google sign-in; only the mock and the `invalid_client` answer are tested).
 
 ## Benchmarks
 
@@ -86,7 +103,22 @@ released after closing (see ADR-11).
 
 CPU is a percentage of the whole machine (Task Manager's scale). \* Intel runs its encoder on the media engine that Windows labels "Video Decode".
 
-Still to benchmark: with a GPU-heavy game running, on NVIDIA and AMD, at 1440p/4K, 120+ fps.
+Player (M7), 1920×1200 60 fps clip shown at 1280×720: 5.6% CPU and 71 MB for
+the player alone, about 93 MB for the whole app while playing. Before
+`MF_LOW_LATENCY` the source reader queued frames and used ~250 MB. GPU decode
+(D3D11 device manager) was measured too: 1.7% CPU but +150 MB and dropped
+frames when copying textures back for Slint (ADR-15).
+
+Recording memory (M9): starting with 4 NV12 surfaces instead of 8 saved 15 MB
+(encoder setup +75 → +60 MB in `memory_by_stage`). The app recording the
+smoke-test window, 10 s buffer (26 MB), window closed: 193 MB private, 0.44% CPU,
+0 of 3,601 frames dropped.
+
+Real game (M9): Roblox, window capture 1920×1200 60 fps, 31 s buffer: 3,601
+frames encoded, 0 dropped, 0.57% CPU, 274–286 MB private (incl. the open
+window and the 74 MB buffer). GPU engine usage was not sampled.
+
+Still to benchmark: a GPU-heavy game with GPU engine usage, on NVIDIA and AMD, at 1440p/4K, 120+ fps.
 
 ## Architecture decisions
 
@@ -167,9 +199,40 @@ folder stays the source of truth.
 well under a second and frees its models, thumbnails and renderer buffers.
 Library and thumbnail threads live with the window and end with it.
 
-**Still planned, evaluated when their milestone starts:** `keyring` (Windows
-Credential Manager), S3 signing for R2/B2/S3, Google Drive REST, playback
-(Media Foundation → D3D11 texture shown in Slint).
+**ADR-14: Cloud on Windows APIs, not crates.** WinHTTP (HTTP/TLS/proxy),
+BCrypt (SHA-256, HMAC, random), Credential Manager (`CredWriteW`) and
+`Windows.Networking.Connectivity` (metered) instead of `reqwest`/`rustls`,
+`sha2`/`hmac`, `keyring` and an AWS/Google SDK. Same features, no TLS stack or
+async runtime in the binary, and the user's proxy and certificate store just
+work. Cost: ~1,500 lines in `src/cloud/` including tests. Redirects are off
+because Google's resumable upload answers `308` without a Location.
+
+**ADR-15: Software decode in the player.** Slint's software renderer needs
+CPU pixels anyway; GPU decode saved CPU but added ~150 MB and dropped frames
+on readback. With `MF_LOW_LATENCY`, software decode of a 1080p60 clip is 5.6%
+CPU for a window the user is looking at. Revisit with a GPU renderer.
+
+**ADR-16: Movie timescale 90 kHz in the MP4 writer.** The `mp4` crate converts
+sample durations to the movie timescale with integer division, which truncated
+them (Media Foundation then reported clips too short). Using the video track's
+90 kHz timescale for the movie header makes the conversion exact. The library
+now reads the video track's duration, and its index was rebuilt
+(`user_version` 1).
+
+**ADR-17: Lossless trim only, starting at a keyframe.** A copy is instant and
+loses nothing; the 1 s GOP (ADR-4) bounds the extra lead-in to under 1 s. A
+frame-exact start would re-encode the first GOP; not done yet.
+
+**ADR-18: S3 path-style addressing, virtual-hosted only for `*.amazonaws.com`.**
+R2, B2 and MinIO accept path style for any bucket name; AWS requires
+virtual-hosted for new buckets.
+
+**ADR-19: Google Drive with the user's own OAuth client unless one is built in.**
+A public OAuth client for `drive.file` needs Google verification, and its
+secret can't be kept secret in an open-source binary anyway (Google's installed
+app flow treats it as public; PKCE protects the exchange). Builds can embed one
+with `CLIPZERO_GOOGLE_CLIENT_ID`/`_SECRET`; otherwise the Storage page asks for
+a client ID and secret from the user's Google Cloud project.
 
 ## Known issues and limitations
 
@@ -182,17 +245,27 @@ Credential Manager), S3 signing for R2/B2/S3, Google Drive REST, playback
 - **Thumbnails depend on Windows thumbnails.** With Explorer set to "always show icons, never thumbnails", or for files Windows cannot decode, cards show a dark placeholder. Windows picks the thumbnail frame.
 - **Hotkey capture** accepts F1–F24, Insert/Delete/Home/End/PageUp/PageDown/Pause, and letters/digits only with Ctrl, Alt or Win. Shifted symbols and PrintScreen cannot be recorded (PrintScreen can still be set in `settings.json`).
 - **Software rendering cost:** scrolling a large library repaints on the CPU; fine at 1080p/1440p in testing, not yet measured on 4K.
+- **Trims start at a keyframe**, up to 1 s before the start mark. Files with B-frames or non-48 kHz-stereo audio (i.e. not made by ClipZero) are refused, not trimmed.
+- **The player decodes in software** (ADR-15): about 5–6% CPU while a clip plays; 4K clips are scaled to 1280×720 for display.
+- **Interrupted S3 multipart uploads** are aborted on failure or cancel, but if ClipZero is killed mid-upload the parts stay in the bucket until a lifecycle rule removes them. The job restarts from the beginning.
+- **Presigned S3 links expire after 7 days** (the SigV4 maximum). Set a public URL for buckets served publicly (e.g. an R2 custom domain) to get permanent links.
+- **Google Drive needs an OAuth client** (ADR-19) and is untested against Google itself.
+- **The library shows local clips only.** A clip deleted locally after upload is not listed, even though it is in the cloud.
+- **No software-encoder fallback:** without a hardware H.264 encoder (some VMs, the Basic Display Adapter), recording fails with a notification.
+- **Capture and encoding use the default GPU** (the one with the primary display). On hybrid laptops that is usually the iGPU, which leaves the dGPU to the game; it is not selectable.
+- **Windows 10:** the yellow capture border may appear (removing it, `SetIsBorderRequired`, needs a newer build; the call's failure is ignored), and WinHTTP falls back to TLS 1.2. Neither is tested on Windows 10 yet.
 - **AAC encoder priming** shifts audio by about 20 ms; this is inside the measured sync spread.
-- **NV12 input slots are reused round-robin (8 slots)**, assuming the encoder holds fewer than 8 inputs (`shortcut:` in `encoder.rs`). The fix if corruption ever appears: `IMFTrackedSample`.
-- **About 150 MB private memory once recording**, mostly the D3D11/Media Foundation/Intel MFT runtime and GPU allocations (an iGPU uses system RAM). The ring adds bitrate × (buffer + 1 s). To investigate in M9.
-- **The video processor uses ~18% of the iGPU's video-processing engine** for BGRA→NV12 conversion; a compute shader may be cheaper (M9).
+- **NV12 input surfaces are reused round-robin**, starting with 4 and growing to at most 8 while fewer than 2 spare surfaces remain beyond the frames still in the encoder. A surface counts as free once its frame's packet came out (`shortcut:` in `encoder.rs`). Intel keeps at most 2 frames in flight and stays at 4. The fix if corruption ever appears: `IMFTrackedSample`.
+- **About 140 MB private memory once recording**, before the ring (bitrate × (buffer + 1 s)). Measured per stage at 1920×1200 (`memory_by_stage`, iGPU memory counts as private): D3D11 device 26 MB, captured-frame texture 14 MB, video processor 24 MB, 4 NV12 surfaces ~16 MB, Intel encoder MFT 18 MB, plus the WGC frame pool and buffers that fill while encoding. Most of it is driver allocations that only a different pipeline could avoid (e.g. a compute-shader conversion instead of the video processor).
+- **The video processor uses ~18% of the iGPU's video-processing engine** and 24 MB of memory for BGRA→NV12 conversion; a compute shader may be cheaper. Not tried yet.
 - **Colour metadata:** Intel's MFT writes no BT.709 VUI (`color_space=unknown`). Players assume BT.709 for HD, which matches what we encode.
 - **H.264 level limits:** monitors above 4096 px wide, e.g. 5120×1440, likely need `height` set or HEVC (planned).
 - The built-in game executable names come from common knowledge and are **not individually verified**. Corrections are welcome.
 
-## Next tasks (milestone 7)
+## Next tasks (milestone 9, then 10)
 
-1. In-app playback: Media Foundation source reader (hardware decode) → D3D11 texture → Slint image, with play/pause, seek and per-track audio (game/mic) mute.
-2. Trimming without re-encoding: cut at keyframes (1 s GOP) using the existing MP4 writer; optional precise cut by re-encoding only the first GOP.
-3. Clip details: resolution, fps, tracks, file location.
-4. Pause/resume recording from the window.
+1. Try a compute-shader BGRA→NV12 conversion against the video processor (24 MB, ~18% of the video engine); GPU engine usage while recording a GPU-heavy game.
+2. Software rendering on a 4K monitor (library scroll, player); there is none on the test machine.
+3. Compatibility runs that need other hardware: NVIDIA and AMD encoders, Windows 10, 1440p/4K and 120+ fps, games with anti-cheat or exclusive fullscreen.
+4. Google Drive against Google with a real OAuth client; S3/R2/B2 with real buckets.
+5. Milestone 10: installer with a Start-menu shortcut and AppUserModelID (named notifications), release builds.

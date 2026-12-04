@@ -8,11 +8,26 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use slint::{ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel};
+
+use crate::{
+    cloud::{
+        self, gdrive,
+        s3::S3,
+        secret,
+        uploads::{self, Job, State, provider_name},
+    },
+    player::{self, Player},
+    settings::{Provider, ProviderKind},
+};
 use windows::{
     Win32::{
         Foundation::{FILETIME, HWND, SYSTEMTIME},
@@ -51,6 +66,7 @@ const THUMB_CACHE: usize = 120;
 /// Requested thumbnail size (fits a card on a 150% display).
 const THUMB_SIZE: (i32, i32) = (400, 225);
 const HOME_ROWS: usize = 2;
+const PAGE_PLAYER: i32 = 5;
 
 pub struct Ui {
     pub window: MainWindow,
@@ -68,6 +84,12 @@ pub struct Ui {
     recording_since: Rc<Cell<Option<Instant>>>,
     clock: Timer,
     toast_timer: Timer,
+    player: Option<Player>,
+    player_path: PathBuf,
+    /// Events from a player that was already replaced are ignored.
+    player_gen: u64,
+    /// Set to stop a Google sign-in that is waiting for the browser.
+    sign_in_cancel: Arc<AtomicBool>,
 }
 
 impl Ui {
@@ -82,6 +104,7 @@ impl Ui {
         window.set_recent_rows(ModelRc::from(recent_grid.clone() as Rc<dyn Model<Data = ClipRow>>));
 
         window.on_quick_clip(|| with_app(|a| a.save_clip()));
+        window.on_pause_toggled(|| with_app(|a| a.toggle_pause()));
         window.on_columns_changed(|n| with_ui(move |ui| ui.set_columns(n.max(1) as usize)));
         window.on_filter_changed(|| with_ui(|ui| ui.refresh_library()));
         window.on_settings_changed(|| {
@@ -140,10 +163,165 @@ impl Ui {
         window.on_open_logs(|| crate::app::open_in_explorer(&app_dir(), false));
 
         let actions = window.global::<ClipActions>();
+        actions.on_play(|path| with_ui(move |ui| ui.play(PathBuf::from(path.as_str()))));
         actions.on_open(|path| shell_open(Path::new(path.as_str())));
+        actions.on_upload(|path| with_app(move |a| a.upload_from_ui(Path::new(path.as_str()))));
         actions.on_show_in_folder(|path| crate::app::open_in_explorer(Path::new(path.as_str()), true));
         actions.on_rename(|path, name| with_ui(move |ui| ui.library.send(Command::Rename(path.as_str().into(), name.into()))));
         actions.on_delete(|path| with_ui(move |ui| ui.library.send(Command::Delete(path.as_str().into()))));
+
+        window.on_player_stopped(|| with_ui(|ui| ui.stop_player()));
+        window.on_player_toggle(|| {
+            with_ui(|ui| {
+                let playing = ui.window.get_player_playing();
+                ui.send_player(if playing { player::Command::Pause } else { player::Command::Play });
+            })
+        });
+        window.on_player_seek(|t| {
+            with_ui(move |ui| {
+                ui.window.set_player_position(t);
+                ui.send_player(player::Command::Seek(t as f64));
+            })
+        });
+        window.on_player_track(|i, on| {
+            with_ui(move |ui| {
+                ui.window.get_player_tracks().set_row_data(i as usize, PlayerTrack { name: track_name(i as usize, ui.window.get_player_tracks().row_count()).into(), on });
+                ui.send_player(player::Command::Track(i as usize, on));
+            })
+        });
+        window.on_player_trim(|start, end| with_ui(move |ui| ui.save_trim(start as f64, end as f64)));
+        window.on_player_open_external(|| {
+            with_ui(|ui| {
+                ui.send_player(player::Command::Pause);
+                shell_open(&ui.player_path);
+            })
+        });
+        window.on_player_upload(|| {
+            with_app(|a| {
+                let Some(path) = a.ui.as_ref().map(|ui| ui.player_path.clone()) else { return };
+                a.upload_from_ui(&path);
+            })
+        });
+        window.on_storage_shown(|| with_app(|a| a.uploads.send(uploads::Command::Refresh)));
+        window.on_upload_retry(|id| with_app(move |a| a.uploads.send(uploads::Command::Retry(id as i64))));
+        window.on_upload_cancel(|id| with_app(move |a| a.uploads.send(uploads::Command::Cancel(id as i64))));
+        window.on_upload_link(|id| with_app(move |a| a.uploads.send(uploads::Command::CopyLink(id as i64))));
+        window.on_uploads_clear(|| with_app(|a| a.uploads.send(uploads::Command::Clear)));
+        window.on_provider_toggled(|id, on| {
+            with_app(move |a| {
+                a.update_settings(|s| s.providers.iter_mut().filter(|p| p.id == id.as_str()).for_each(|p| p.enabled = on));
+                a.uploads.send(uploads::Command::Refresh);
+            })
+        });
+        window.on_remove_provider(|id| {
+            with_app(move |a| {
+                a.update_settings(|s| s.providers.retain(|p| p.id != id.as_str()));
+                secret::delete(&id);
+                secret::delete(&format!("{id}/client"));
+            })
+        });
+        window.on_add_provider(|drive| {
+            with_ui(move |ui| {
+                let form = ProviderForm {
+                    id: cloud::hex(&cloud::random_bytes::<6>()).into(),
+                    drive,
+                    folder: "ClipZero".into(),
+                    builtin_client: gdrive::BUILT_IN_CLIENT.is_some(),
+                    ..Default::default()
+                };
+                ui.window.set_provider_form(form);
+                ui.window.set_provider_dialog(true);
+            })
+        });
+        window.on_edit_provider(|id| {
+            with_app(move |a| {
+                let (Some(ui), Some(p)) = (&a.ui, a.settings.providers.iter().find(|p| p.id == id.as_str())) else { return };
+                ui.window.set_provider_form(ProviderForm {
+                    id: p.id.as_str().into(),
+                    drive: p.kind == ProviderKind::Drive,
+                    editing: true,
+                    endpoint: p.endpoint.as_str().into(),
+                    region: p.region.as_str().into(),
+                    bucket: p.bucket.as_str().into(),
+                    access_key: p.access_key_id.as_str().into(),
+                    has_secret: secret::get(&p.id).is_some(),
+                    folder: p.folder.as_str().into(),
+                    public_url: p.public_url.as_str().into(),
+                    client_id: p.client_id.as_str().into(),
+                    builtin_client: gdrive::BUILT_IN_CLIENT.is_some() && p.client_id.is_empty(),
+                    share_links: p.share_links,
+                    account: p.account.as_str().into(),
+                    ..Default::default()
+                });
+                ui.window.set_provider_dialog(true);
+            })
+        });
+        window.on_form_cancel(|| {
+            with_ui(|ui| {
+                ui.sign_in_cancel.store(true, Ordering::Relaxed);
+                let f = ui.window.get_provider_form();
+                if !f.editing {
+                    secret::delete(&f.id);
+                }
+                ui.window.set_provider_dialog(false);
+            })
+        });
+        window.on_form_test(|| {
+            with_ui(|ui| {
+                let f = ui.window.get_provider_form();
+                let s3 = form_s3(&f);
+                ui.set_form_status("", false, true);
+                std::thread::spawn(move || {
+                    let r = s3.and_then(|s3| s3.test(&uploads::prefix(&f.folder)).map_err(|e| e.to_string()));
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_ui(move |ui| match r {
+                            Ok(()) => ui.set_form_status("Connected. ClipZero could write to the bucket.", false, false),
+                            Err(e) => ui.set_form_status(&e, true, false),
+                        })
+                    });
+                });
+            })
+        });
+        window.on_form_sign_in(|| {
+            with_ui(|ui| {
+                let f = ui.window.get_provider_form();
+                let Some((client_id, client_secret)) = form_client(&f) else {
+                    return ui.set_form_status("Enter the OAuth client ID and secret first.", true, false);
+                };
+                let cancel = Arc::new(AtomicBool::new(false));
+                ui.sign_in_cancel = cancel.clone();
+                ui.set_form_status("Waiting for you to sign in in the browser…", false, true);
+                std::thread::spawn(move || {
+                    let ep = gdrive::Endpoints::default();
+                    let r = gdrive::authorize(&client_id, &client_secret, &ep, &cloud::http::open_browser, &cancel).and_then(|refresh| {
+                        let account = gdrive::Drive::new(&client_id, &client_secret, &refresh, ep).account()?;
+                        secret::set(&f.id, &refresh)?;
+                        Ok(account.email)
+                    });
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_ui(move |ui| match r {
+                            Ok(email) => {
+                                let mut f = ui.window.get_provider_form();
+                                f.account = email.as_str().into();
+                                ui.window.set_provider_form(f);
+                                ui.set_form_status(&format!("Signed in as {email}."), false, false);
+                            }
+                            Err(e) if e.is::<cloud::http::Canceled>() => {}
+                            Err(e) => ui.set_form_status(&e.to_string(), true, false),
+                        })
+                    });
+                });
+            })
+        });
+        window.on_form_save(|| with_app(|a| a.save_provider_form()));
+        window.on_player_show_in_folder(|| with_ui(|ui| crate::app::open_in_explorer(&ui.player_path, true)));
+        window.on_player_delete(|| {
+            with_ui(|ui| {
+                let path = ui.player_path.clone();
+                ui.window.set_page(ui.window.get_return_page());
+                ui.library.send(Command::Delete(path));
+            })
+        });
 
         let library = Library::spawn(app_dir().join("library.db"), |update| {
             let _ = slint::invoke_from_event_loop(move || with_ui(move |ui| ui.on_library(update)));
@@ -163,6 +341,10 @@ impl Ui {
             recording_since: Rc::new(Cell::new(None)),
             clock: Timer::default(),
             toast_timer: Timer::default(),
+            player: None,
+            player_path: PathBuf::new(),
+            player_gen: 0,
+            sign_in_cancel: Arc::new(AtomicBool::new(false)),
         };
         ui.load_settings(settings);
         ui.sync();
@@ -253,6 +435,176 @@ impl Ui {
                 self.refresh_library();
                 self.refresh_stats();
             }
+        }
+    }
+
+    /// Opens `path` on the player page and starts playing.
+    fn play(&mut self, path: PathBuf) {
+        let w = &self.window;
+        if w.get_page() != PAGE_PLAYER {
+            w.set_return_page(w.get_page());
+        }
+        let info = self.all.iter().find(|c| c.path == path);
+        let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let mut details = vec![];
+        match info {
+            Some(c) => {
+                w.set_player_title(title(c).into());
+                w.set_player_subtitle(format!("{} · {}", game_label(&c.game), local_date(c.created)).into());
+                details.push(("Game", game_label(&c.game).to_string()));
+                details.push(("Recorded", local_date(c.created)));
+                details.push(("Length", clock(c.duration.round() as u64)));
+                details.push(("Resolution", format!("{}x{}", c.width, c.height)));
+                details.push(("Size", size(c.size)));
+            }
+            None => {
+                w.set_player_title(path.file_stem().unwrap_or_default().to_string_lossy().as_ref().into());
+                w.set_player_subtitle("".into());
+            }
+        }
+        details.push(("File", file));
+        let details: Vec<Detail> = details.into_iter().map(|(label, value)| Detail { label: label.into(), value: value.into() }).collect();
+        w.set_player_details(ModelRc::new(VecModel::from(details)));
+        w.set_player_tracks(ModelRc::new(VecModel::<PlayerTrack>::default()));
+        w.set_player_frame(Image::default());
+        w.set_player_error("".into());
+        w.set_player_position(0.0);
+        w.set_player_duration(info.map_or(0.0, |c| c.duration as f32));
+        w.set_player_playing(true);
+        w.set_player_saving(false);
+        w.set_trim_start(-1.0);
+        w.set_trim_end(-1.0);
+        w.set_page(PAGE_PLAYER);
+
+        self.player_gen += 1;
+        let gen_ = self.player_gen;
+        self.player = None; // stops the previous clip
+        self.player = Some(Player::open(path.clone(), move |e| {
+            let _ = slint::invoke_from_event_loop(move || with_ui(move |ui| ui.on_player(gen_, e)));
+        }));
+        self.player_path = path;
+    }
+
+    fn on_player(&mut self, gen_: u64, event: player::Event) {
+        if gen_ != self.player_gen {
+            return;
+        }
+        let w = &self.window;
+        match event {
+            player::Event::Opened { duration, tracks, .. } => {
+                w.set_player_duration(w.get_player_duration().max(duration as f32));
+                let rows: Vec<PlayerTrack> = (0..tracks).map(|i| PlayerTrack { name: track_name(i, tracks).into(), on: true }).collect();
+                w.set_player_tracks(ModelRc::new(VecModel::from(rows)));
+            }
+            player::Event::Frame => {
+                if let Some(frame) = self.player.as_ref().and_then(Player::take_frame) {
+                    w.set_player_frame(Image::from_rgb8(frame));
+                }
+            }
+            player::Event::Position { secs, playing } => {
+                w.set_player_position(secs as f32);
+                w.set_player_playing(playing);
+            }
+            player::Event::Error(e) => {
+                w.set_player_error(e.into());
+                w.set_player_playing(false);
+            }
+        }
+    }
+
+    fn send_player(&self, c: player::Command) {
+        if let Some(p) = &self.player {
+            p.send(c);
+        }
+    }
+
+    fn stop_player(&mut self) {
+        if self.player.take().is_some() {
+            self.player_gen += 1;
+            self.window.set_player_frame(Image::default());
+        }
+    }
+
+    /// Writes "<name> (trimmed).mp4" next to the clip on a worker thread.
+    fn save_trim(&mut self, start: f64, end: f64) {
+        let src = self.player_path.clone();
+        let dst = crate::trim::trimmed_name(&src);
+        self.window.set_player_saving(true);
+        std::thread::spawn(move || {
+            let result = crate::trim::trim(&src, &dst, start, end).map_err(|e| e.to_string());
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ui(move |ui| {
+                    ui.window.set_player_saving(false);
+                    match result {
+                        Ok(secs) => {
+                            let name = dst.file_name().unwrap_or_default().to_string_lossy();
+                            ui.toast(&format!("Saved {name} ({})", clock(secs.round() as u64)));
+                            ui.sync();
+                        }
+                        Err(e) => ui.toast(&format!("Trimming failed: {e}")),
+                    }
+                })
+            });
+        });
+    }
+
+    fn set_form_status(&self, text: &str, error: bool, busy: bool) {
+        let mut f = self.window.get_provider_form();
+        f.status = text.into();
+        f.error = error;
+        f.busy = busy;
+        self.window.set_provider_form(f);
+    }
+
+    /// Shows providers, upload settings hint and the upload queue on the Storage page.
+    pub fn show_uploads(&self, settings: &Settings, jobs: &[Job], usage: &HashMap<String, Result<u64, String>>, waiting: bool) {
+        let providers: Vec<ProviderRow> = settings
+            .providers
+            .iter()
+            .map(|p| {
+                let detail = match (p.enabled, usage.get(&p.id)) {
+                    (false, _) => "Off: new uploads skip this provider".to_string(),
+                    (true, Some(Ok(bytes))) if p.kind == ProviderKind::S3 => format!("Connected · {} in {}", size(*bytes), uploads::prefix(&p.folder).trim_end_matches('/')),
+                    (true, Some(Ok(bytes))) => format!("Connected · {} used", size(*bytes)),
+                    (true, Some(Err(e))) => format!("Error: {e}"),
+                    (true, None) => "Connected".to_string(),
+                };
+                ProviderRow { id: p.id.as_str().into(), name: provider_name(p).into(), detail: detail.into(), drive: p.kind == ProviderKind::Drive, enabled: p.enabled }
+            })
+            .collect();
+        self.window.set_providers(ModelRc::new(VecModel::from(providers)));
+        let rows: Vec<UploadRow> = jobs
+            .iter()
+            .map(|j| {
+                let provider = settings.providers.iter().find(|p| p.id == j.provider).map_or("removed provider".to_string(), provider_name);
+                let progress = if j.size > 0 { j.sent as f32 / j.size as f32 } else { 0.0 };
+                let state = match j.state {
+                    State::Queued => "Queued".to_string(),
+                    State::Uploading => format!("Uploading {:.0}% of {}", progress * 100.0, size(j.size)),
+                    State::Done => format!("Uploaded · {}", size(j.size)),
+                    State::Failed => format!("Failed: {}", j.error),
+                    State::Canceled => "Canceled".to_string(),
+                };
+                UploadRow {
+                    id: j.id as i32,
+                    title: j.path.file_stem().unwrap_or_default().to_string_lossy().as_ref().into(),
+                    detail: format!("{provider} · {state}").into(),
+                    progress,
+                    state: j.state as i32,
+                }
+            })
+            .collect();
+        self.window.set_uploads(ModelRc::new(VecModel::from(rows)));
+        self.window.set_uploads_hint(if waiting { "Waiting for an unmetered connection. Turn on \"Upload when on metered connection\" to upload now.".into() } else { "".into() });
+    }
+
+    pub fn copy_link(&self, link: Result<String, String>) {
+        match link {
+            Ok(url) => match hwnd(&self.window).map(|h| copy_text(h, &url)) {
+                Some(Ok(())) => self.toast("Link copied"),
+                _ => self.toast("Could not copy the link"),
+            },
+            Err(e) => self.toast(&format!("No link: {e}")),
         }
     }
 
@@ -407,6 +759,9 @@ impl Ui {
             startup: s.launch_on_startup,
             notifications: s.notifications,
             clips_dir: s.clips_dir.display().to_string().into(),
+            auto_upload: s.auto_upload,
+            delete_after_upload: s.delete_after_upload,
+            upload_metered: s.upload_on_metered,
         });
         let mb = s.bitrate_mbps as f64 * (s.replay_seconds + 1) as f64 / 8.0;
         w.set_buffer_hint(format!("Kept in memory while a game runs: about {mb:.0} MB.").into());
@@ -454,6 +809,9 @@ impl Ui {
             detect_games: u.detect_games,
             launch_on_startup: u.startup,
             notifications: u.notifications,
+            auto_upload: u.auto_upload,
+            delete_after_upload: u.delete_after_upload,
+            upload_on_metered: u.upload_metered,
             ..base.clone()
         }
     }
@@ -647,6 +1005,116 @@ fn card(c: &ClipInfo, thumbs: &ThumbCache) -> ClipData {
         subtitle: format!("{} · {}", ago(c.created), size(c.size)).into(),
         duration: clock(c.duration.round() as u64).into(),
         thumb: thumbs.get(&c.path),
+    }
+}
+
+/// An S3 client from the provider form (the stored secret when the field is left empty).
+fn form_s3(f: &ProviderForm) -> Result<S3, String> {
+    let secret = if f.secret.is_empty() { secret::get(&f.id).unwrap_or_default() } else { f.secret.to_string() };
+    let endpoint = f.endpoint.trim().trim_end_matches('/').to_string();
+    if endpoint.is_empty() || f.bucket.trim().is_empty() || f.access_key.trim().is_empty() || secret.is_empty() {
+        return Err("Enter the endpoint, bucket, access key ID and secret access key.".into());
+    }
+    cloud::http::split_url(&endpoint).map_err(|e| e.to_string())?;
+    Ok(S3 { endpoint, region: f.region.trim().into(), bucket: f.bucket.trim().into(), access_key: f.access_key.trim().into(), secret, public_url: f.public_url.trim().into() })
+}
+
+/// The OAuth client for the Drive form: entered, previously saved, or built in.
+fn form_client(f: &ProviderForm) -> Option<(String, String)> {
+    if f.builtin_client {
+        return gdrive::BUILT_IN_CLIENT.map(|(a, b)| (a.into(), b.into()));
+    }
+    let secret = if f.client_secret.is_empty() { secret::get(&format!("{}/client", f.id)).unwrap_or_default() } else { f.client_secret.to_string() };
+    (!f.client_id.trim().is_empty() && !secret.is_empty()).then(|| (f.client_id.trim().to_string(), secret))
+}
+
+impl crate::app::App {
+    /// Saves the provider dialog into settings (secrets into Credential Manager).
+    pub(crate) fn save_provider_form(&mut self) {
+        let Some(ui) = &self.ui else { return };
+        let f = ui.window.get_provider_form();
+        let mut p = self.settings.providers.iter().find(|p| p.id == f.id.as_str()).cloned().unwrap_or(Provider { id: f.id.to_string(), enabled: true, ..Default::default() });
+        p.folder = f.folder.trim().to_string();
+        if f.drive {
+            let Some((client_id, client_secret)) = form_client(&f) else {
+                return ui.set_form_status("Enter the OAuth client ID and secret.", true, false);
+            };
+            if f.account.is_empty() || secret::get(&p.id).is_none() {
+                return ui.set_form_status("Sign in with Google first.", true, false);
+            }
+            p.kind = ProviderKind::Drive;
+            p.account = f.account.to_string();
+            p.share_links = f.share_links;
+            p.client_id = if f.builtin_client { String::new() } else { client_id };
+            if !f.builtin_client
+                && let Err(e) = secret::set(&format!("{}/client", p.id), &client_secret)
+            {
+                return ui.set_form_status(&e.to_string(), true, false);
+            }
+        } else {
+            let s3 = match form_s3(&f) {
+                Ok(s3) => s3,
+                Err(e) => return ui.set_form_status(&e, true, false),
+            };
+            if let Err(e) = secret::set(&p.id, &s3.secret) {
+                return ui.set_form_status(&e.to_string(), true, false);
+            }
+            p.kind = ProviderKind::S3;
+            (p.endpoint, p.region, p.bucket, p.access_key_id, p.public_url) = (s3.endpoint, s3.region, s3.bucket, s3.access_key, s3.public_url);
+        }
+        ui.window.set_provider_dialog(false);
+        self.update_settings(|s| match s.providers.iter_mut().find(|x| x.id == p.id) {
+            Some(x) => *x = p,
+            None => s.providers.push(p),
+        });
+        self.uploads.send(uploads::Command::Refresh);
+    }
+
+    /// Upload from a clip menu or the player, with feedback in the window.
+    pub(crate) fn upload_from_ui(&self, path: &Path) {
+        let Some(ui) = &self.ui else { return };
+        if self.upload(path) {
+            let n = self.settings.providers.iter().filter(|p| p.enabled).count();
+            ui.toast(&format!("Uploading to {n} provider{}", if n == 1 { "" } else { "s" }));
+        } else {
+            ui.toast("Add a storage provider on the Storage page first");
+        }
+    }
+}
+
+/// Puts text on the clipboard.
+fn copy_text(owner: HWND, text: &str) -> windows::core::Result<()> {
+    use windows::Win32::{
+        Foundation::HANDLE,
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Ole::CF_UNICODETEXT,
+        },
+    };
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        OpenClipboard(Some(owner))?;
+        let result = (|| {
+            EmptyClipboard()?;
+            let mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2)?;
+            let ptr = GlobalLock(mem) as *mut u16;
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(mem);
+            SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(mem.0))).map(|_| ())
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// ClipZero records system audio first, then the microphone.
+fn track_name(i: usize, count: usize) -> &'static str {
+    match (count, i) {
+        (1, _) => "Audio",
+        (2, 0) => "Game audio",
+        (2, 1) => "Microphone",
+        _ => "Audio track",
     }
 }
 

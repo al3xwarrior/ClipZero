@@ -48,6 +48,11 @@ impl Index {
             std::fs::create_dir_all(dir)?;
         }
         let db = Connection::open(path)?;
+        // The index is only a cache of the folder: on a format change it is rebuilt.
+        // Version 1: durations from the video track (version 0 read the movie header, short in early clips).
+        if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 1 {
+            db.execute_batch("DROP TABLE IF EXISTS clips; PRAGMA user_version = 1;")?;
+        }
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS clips (
                 path TEXT PRIMARY KEY, game TEXT NOT NULL, created INTEGER NOT NULL,
@@ -134,13 +139,14 @@ fn find_clips(dir: &Path) -> Vec<FoundFile> {
     out
 }
 
-/// Duration and video size from the MP4 header (no decoding).
+/// Duration and video size from the MP4 header (no decoding). The video track's own duration is
+/// used: clips from before the muxer fix have a movie header a few percent short.
 fn probe(path: &Path) -> Option<(f64, u32, u32)> {
     let file = File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
     let mp4 = mp4::Mp4Reader::read_header(BufReader::new(file), size).ok()?;
     let video = mp4.tracks().values().find(|t| t.track_type().ok() == Some(mp4::TrackType::Video))?;
-    Some((mp4.duration().as_secs_f64(), video.width() as u32, video.height() as u32))
+    Some((video.duration().as_secs_f64(), video.width() as u32, video.height() as u32))
 }
 
 /// Renames a clip within its folder. `name` is the new file name without extension.

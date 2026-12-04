@@ -103,7 +103,10 @@ pub fn write_mp4(path: &Path, clip: &Clip) -> Result<f64, Box<dyn std::error::Er
         major_brand: str::parse("isom")?,
         minor_version: 512,
         compatible_brands: ["isom", "iso2", "avc1", "mp41"].iter().map(|b| str::parse::<FourCC>(b)).collect::<Result<_, _>>()?,
-        timescale: 1000,
+        // The mp4 crate adds each sample's duration to tkhd/mvhd in this timescale, truncating:
+        // with 1000, a 60 fps frame counts as 16 ms and headers came out ~4% short. 90 kHz is exact
+        // for video and for AAC frames (1024 samples at 48 kHz = 1920 ticks).
+        timescale: VIDEO_TIMESCALE,
     };
     let mut writer = Mp4Writer::write_start(BufWriter::new(File::create(path)?), &config)?;
     writer.add_track(&TrackConfig {

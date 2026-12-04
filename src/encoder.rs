@@ -39,9 +39,12 @@ pub struct EncoderConfig {
     pub preferred: String,
 }
 
-/// Number of NV12 input surfaces cycled through.
-/// shortcut: slots are reused round-robin assuming the encoder holds fewer than this many inputs (low-latency mode keeps its pipeline shallow); switch to IMFTrackedSample if corrupted frames ever appear.
-const SLOTS: usize = 8;
+/// NV12 input surfaces (~4 MB each at 1080p) are cycled round-robin. We start with
+/// MIN_SLOTS and add one whenever fewer than two spare surfaces remain beyond the frames
+/// still in the encoder (Intel Quick Sync keeps at most 2), up to MAX_SLOTS.
+/// shortcut: a surface counts as free once its frame's packet came out; switch to IMFTrackedSample if corrupted frames ever appear.
+const MIN_SLOTS: usize = 4;
+const MAX_SLOTS: usize = 8;
 
 pub struct HwEncoder {
     pub name: String,
@@ -59,6 +62,9 @@ pub struct HwEncoder {
     input: Option<(u64, ID3D11VideoProcessorInputView)>,
     slots: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     next_slot: usize,
+    /// Frames given to the encoder and packets received back (one per frame, no B-frames).
+    submitted: u64,
+    received: u64,
     pending_input: u32,
     provides_samples: bool,
     output_size: u32,
@@ -79,7 +85,7 @@ impl HwEncoder {
             let luid = gpu.device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?.AdapterLuid;
             let (name, transform) = open_encoder(luid, &manager, &cfg)?;
             let events: IMFMediaEventGenerator = transform.cast()?;
-            let (video_device, video_context, enumerator, processor, slots) = create_processor(gpu, &cfg)?;
+            let (video_device, video_context, enumerator, processor) = create_processor(gpu, &cfg)?;
 
             let mut enc = Self {
                 name,
@@ -95,12 +101,17 @@ impl HwEncoder {
                 enumerator,
                 processor,
                 input: None,
-                slots,
+                slots: Vec::with_capacity(MAX_SLOTS),
                 next_slot: 0,
+                submitted: 0,
+                received: 0,
                 pending_input: 0,
                 provides_samples: false,
                 output_size: 0,
             };
+            for _ in 0..MIN_SLOTS {
+                enc.add_slot()?;
+            }
             enc.read_stream_info()?;
             enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -147,8 +158,11 @@ impl HwEncoder {
                 let _ = set_u32(codec, &CODECAPI_AVEncVideoForceKeyFrame, 1);
                 self.since_key = 0;
             }
+            if (self.submitted - self.received) as usize + 2 > self.slots.len() && self.slots.len() < MAX_SLOTS {
+                self.add_slot()?;
+            }
             let (texture, view) = &self.slots[self.next_slot];
-            self.next_slot = (self.next_slot + 1) % SLOTS;
+            self.next_slot = (self.next_slot + 1) % self.slots.len();
             let stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: ManuallyDrop::new(self.input.as_ref().map(|(_, v)| v.clone())),
@@ -170,8 +184,37 @@ impl HwEncoder {
             sample.SetSampleDuration(duration)?;
             self.transform.ProcessInput(0, &sample, 0)?;
         }
+        self.submitted += 1;
         self.pending_input -= 1;
         Ok(true)
+    }
+
+    /// Adds an NV12 surface where the next frame goes, so the surfaces still in use are written last.
+    unsafe fn add_slot(&mut self) -> Result<()> {
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: self.cfg.width,
+                Height: self.cfg.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+            };
+            let mut tex = None;
+            self.video_device.cast::<ID3D11Device>()?.CreateTexture2D(&desc, None, Some(&mut tex))?;
+            let tex = tex.unwrap();
+            let mut view = None;
+            self.video_device.CreateVideoProcessorOutputView(&tex, &self.enumerator, &view_desc, Some(&mut view))?;
+            self.slots.insert(self.next_slot, (tex, view.unwrap()));
+        }
+        Ok(())
     }
 
     /// Points the video processor at a (new) source texture and letterboxes it
@@ -238,6 +281,7 @@ impl HwEncoder {
             let keyframe = crate::mux::nal_units(&data).any(|n| n.first().map(|b| b & 0x1f) == Some(5));
             self.since_key = if keyframe { 0 } else { self.since_key + 1 };
             out.push(Packet { pts: sample.GetSampleTime()?, keyframe, data: data.into() });
+            self.received += 1;
         }
         Ok(())
     }
@@ -404,13 +448,7 @@ unsafe fn configure(t: &IMFTransform, manager: &IMFDXGIDeviceManager, cfg: &Enco
     }
 }
 
-type Processor = (
-    ID3D11VideoDevice,
-    ID3D11VideoContext,
-    ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessor,
-    Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
-);
+type Processor = (ID3D11VideoDevice, ID3D11VideoContext, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor);
 
 /// Sets up the GPU BGRA -> NV12 (BT.709 limited range) conversion and scaling.
 unsafe fn create_processor(gpu: &Gpu, cfg: &EncoderConfig) -> Result<Processor> {
@@ -432,37 +470,74 @@ unsafe fn create_processor(gpu: &Gpu, cfg: &EncoderConfig) -> Result<Processor> 
         let enumerator = video_device.CreateVideoProcessorEnumerator(&content)?;
         let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
 
-        let tex_desc = D3D11_TEXTURE2D_DESC {
-            Width: cfg.width,
-            Height: cfg.height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-            ..Default::default()
-        };
-        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
-        };
-        let mut slots = Vec::with_capacity(SLOTS);
-        for _ in 0..SLOTS {
-            let mut tex = None;
-            gpu.device.CreateTexture2D(&tex_desc, None, Some(&mut tex))?;
-            let tex = tex.unwrap();
-            let mut view = None;
-            video_device.CreateVideoProcessorOutputView(&tex, &enumerator, &out_desc, Some(&mut view))?;
-            slots.push((tex, view.unwrap()));
-        }
-
         // Color spaces: input full-range RGB, output BT.709 limited-range YCbCr.
         // Bitfield layout: Usage:1, RGB_Range:1, YCbCr_Matrix:1, YCbCr_xvYCC:1, Nominal_Range:2.
         video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
         video_context.VideoProcessorSetOutputColorSpace(&processor, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) });
         video_context.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-        Ok((video_device, video_context, enumerator, processor, slots))
+        Ok((video_device, video_context, enumerator, processor))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{capture::create_texture, diag::ProcessMonitor};
+
+    /// Private memory at each pipeline stage, without capturing anything (a blank texture is encoded).
+    #[test]
+    #[ignore]
+    fn memory_by_stage() {
+        unsafe {
+            windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).ok().unwrap();
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+        }
+        let mut mon = ProcessMonitor::new();
+        let mut last = mon.sample().private_mb;
+        let mut stage = |name: &str| {
+            let now = mon.sample().private_mb;
+            println!("{name:<28} {now:7.1} MB private ({:+.1})", now - last);
+            last = now;
+        };
+        stage("start (COM + MF)");
+        let gpu = Gpu::new().unwrap();
+        stage("D3D11 device");
+        let (w, h) = (1920, 1200);
+        let latest = Latest { texture: create_texture(&gpu.device, w, h).unwrap(), width: w, height: h, generation: 0 };
+        stage("1 BGRA frame texture");
+        let cfg = EncoderConfig { width: w, height: h, fps: 60, bitrate: 20_000_000, preferred: "auto".into() };
+        let parts = unsafe { create_processor(&gpu, &cfg).unwrap() };
+        stage("video processor");
+        drop(parts);
+        stage("  (processor dropped)");
+        unsafe {
+            let (mut token, mut manager) = (0, None);
+            MFCreateDXGIDeviceManager(&mut token, &mut manager).unwrap();
+            let manager: IMFDXGIDeviceManager = manager.unwrap();
+            manager.ResetDevice(&gpu.device, token).unwrap();
+            let luid = gpu.device.cast::<IDXGIDevice>().unwrap().GetAdapter().unwrap().GetDesc().unwrap().AdapterLuid;
+            let t = open_encoder(luid, &manager, &cfg).unwrap();
+            stage("encoder MFT alone");
+            drop(t);
+            stage("  (MFT dropped)");
+        }
+        let mut enc = HwEncoder::new(&gpu, cfg).unwrap();
+        stage(&format!("encoder ({})", enc.name.chars().take(14).collect::<String>()));
+        let (mut out, mut bytes, mut submitted, mut received, mut in_flight) = (Vec::new(), 0, 0, 0, 0);
+        for n in 0..300i64 {
+            enc.poll(&mut out).unwrap();
+            received += out.len();
+            bytes += out.drain(..).map(|p| p.data.len()).sum::<usize>();
+            submitted += enc.encode(&latest, n * 166_667, 166_667).unwrap() as usize;
+            in_flight = in_flight.max(submitted - received);
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        stage("after 300 frames encoded");
+        println!("{submitted} submitted, {received} out, at most {in_flight} inputs in flight, {} surfaces", enc.slots.len());
+        assert!(bytes > 0, "no output");
+        assert!(enc.slots.len() >= (in_flight + 2).min(MAX_SLOTS), "a surface may be reused while the encoder still has it");
+        drop(enc);
+        stage("encoder dropped");
     }
 }

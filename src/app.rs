@@ -9,6 +9,7 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     ffi::c_void,
     path::{Path, PathBuf},
     sync::{
@@ -44,6 +45,7 @@ use slint::ComponentHandle;
 use crate::{
     autostart,
     capture::Target,
+    cloud::uploads::{self, Uploads},
     games::{Detector, Game},
     hotkey,
     log::{log, timestamp},
@@ -161,6 +163,12 @@ pub(crate) struct App {
     pub(crate) ui: Option<crate::ui::Ui>,
     /// The last recording failure, shown in the window until the next recording starts.
     problem: Option<String>,
+    pub(crate) uploads: Uploads,
+    /// The upload queue as last reported, for the window.
+    pub(crate) jobs: Vec<uploads::Job>,
+    /// Space used per provider id, measured when the Storage page opens.
+    pub(crate) usage: HashMap<String, Result<u64, String>>,
+    pub(crate) upload_waiting: bool,
 }
 
 /// Runs the background app until the user exits it. Returns the process exit code.
@@ -224,6 +232,9 @@ unsafe fn create_app() -> windows::core::Result<()> {
         let (settings, settings_error) = Settings::load();
         let event_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_win_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
+        let uploads = Uploads::spawn(app_dir().join("uploads.db"), settings.clone(), |u| {
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.on_upload(u)));
+        });
         let mut app = App {
             hwnd,
             detector: Detector::new(&settings),
@@ -238,6 +249,10 @@ unsafe fn create_app() -> windows::core::Result<()> {
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             event_hook,
             saves: Vec::new(),
+            uploads,
+            jobs: Vec::new(),
+            usage: HashMap::new(),
+            upload_waiting: false,
             ui: None,
             problem: None,
         };
@@ -364,15 +379,7 @@ impl App {
     fn command(&mut self, id: usize) {
         match id {
             ID_SAVE => self.save_clip(),
-            ID_PAUSE => {
-                self.paused = !self.paused;
-                if self.paused {
-                    self.stop_recording("paused");
-                } else {
-                    self.on_foreground(unsafe { GetForegroundWindow() });
-                }
-                self.update_tooltip();
-            }
+            ID_PAUSE => self.toggle_pause(),
             ID_OPEN => self.show_window(None),
             ID_OPEN_FOLDER => self.open_clips_folder(),
             ID_SETTINGS => self.show_window(Some(PAGE_SETTINGS)),
@@ -435,6 +442,7 @@ impl App {
             self.notify("Could not save settings", &e.to_string(), true);
         }
         self.detector = Detector::new(&self.settings);
+        self.uploads.send(uploads::Command::Settings(Box::new(self.settings.clone())));
         self.apply_settings();
         if let Some(ui) = &mut self.ui {
             ui.load_settings(&self.settings);
@@ -642,6 +650,9 @@ impl App {
             Ok(c) => {
                 log(format!("saved {} ({:.1} s, {} bytes)", c.path.display(), c.seconds, c.bytes));
                 let body = format!("{} · {:.0} s · {:.1} MB\nClick to show in folder.", c.game, c.seconds, c.bytes as f64 / 1048576.0);
+                if self.settings.auto_upload {
+                    self.upload(&c.path);
+                }
                 self.last_clip = Some(c.path);
                 self.notify("Clip saved", &body, false);
                 if let Some(ui) = &self.ui {
@@ -656,6 +667,53 @@ impl App {
         }
     }
 
+    /// Queues a clip for every enabled provider. Returns false when there is none.
+    pub(crate) fn upload(&self, path: &std::path::Path) -> bool {
+        let any = self.settings.providers.iter().any(|p| p.enabled);
+        if any {
+            self.uploads.send(uploads::Command::Enqueue(path.to_path_buf()));
+        }
+        any
+    }
+
+    fn on_upload(&mut self, u: uploads::Update) {
+        use uploads::Update;
+        let name = |p: &std::path::Path| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        match u {
+            Update::Jobs(jobs) => self.jobs = jobs,
+            Update::Progress { id, sent } => {
+                if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+                    j.sent = sent;
+                }
+            }
+            Update::Waiting(w) => self.upload_waiting = w,
+            Update::Uploaded { path, provider } => {
+                self.notify("Clip uploaded", &format!("{} → {provider}", name(&path)), false);
+                if let Some(ui) = &self.ui {
+                    ui.toast(&format!("Uploaded {} to {provider}", name(&path)));
+                }
+            }
+            Update::Failed { path, provider, error } => {
+                self.notify("Upload failed", &format!("{} → {provider}: {error}", name(&path)), false);
+            }
+            Update::Recycled(_) => {
+                if let Some(ui) = &self.ui {
+                    ui.sync();
+                }
+            }
+            Update::Link(link) => {
+                if let Some(ui) = &self.ui {
+                    ui.copy_link(link);
+                }
+                return;
+            }
+            Update::Usage(usage) => self.usage = usage.into_iter().collect(),
+        }
+        if let Some(ui) = &self.ui {
+            ui.show_uploads(&self.settings, &self.jobs, &self.usage, self.upload_waiting);
+        }
+    }
+
     /// Opens the main window (on `page`, if given) or brings it to the front.
     fn show_window(&mut self, page: Option<i32>) {
         if self.ui.is_none() {
@@ -666,6 +724,7 @@ impl App {
                         slint::Timer::single_shot(Duration::ZERO, || with_app(App::on_window_closed));
                         slint::CloseRequestResponse::HideWindow
                     });
+                    ui.show_uploads(&self.settings, &self.jobs, &self.usage, self.upload_waiting);
                     self.ui = Some(ui);
                 }
                 Err(e) => return log(format!("cannot open window: {e}")),
@@ -705,11 +764,22 @@ impl App {
         }
     }
 
+    /// Pauses recording (the buffer is dropped) or resumes it for the game in front.
+    pub(crate) fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        if self.paused {
+            self.stop_recording("paused");
+        } else {
+            self.on_foreground(unsafe { GetForegroundWindow() });
+        }
+        self.update_tooltip();
+    }
+
     /// Shows the current status in the tray tooltip and the window.
     fn update_tooltip(&self) {
         if let Some(ui) = &self.ui {
             let (kind, detail) = match (&self.rec, self.paused, &self.problem) {
-                (_, true, _) => (2, "Resume from the tray menu".to_string()),
+                (_, true, _) => (2, "Resume from Home or the tray".to_string()),
                 (Some(_), ..) => (1, format!("Press {} to clip", self.settings.hotkey)),
                 (None, _, Some(p)) => (3, p.clone()),
                 (None, ..) if !self.settings.detect_games => (0, "Turn it on in Settings".to_string()),

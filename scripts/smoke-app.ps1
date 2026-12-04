@@ -16,6 +16,10 @@ $clips = Join-Path $work 'clips'
 $cfgDir = Join-Path $env:APPDATA 'ClipZero'
 $cfg = Join-Path $cfgDir 'settings.json'
 $log = Join-Path $cfgDir 'clipzero.log'
+# A running game would be detected and recorded instead of the stand-in.
+$known = (Get-Content (Join-Path $root 'src\games.json') -Raw | ConvertFrom-Json) | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_.exe) }
+$running = Get-Process | Where-Object { $known -contains $_.ProcessName } | Select-Object -ExpandProperty ProcessName -Unique
+if ($running) { throw "a game is running ($($running -join ', ')); close it first, or ClipZero would record it" }
 New-Item -ItemType Directory -Force $work, $cfgDir | Out-Null
 Remove-Item -Recurse -Force $clips -ErrorAction SilentlyContinue
 

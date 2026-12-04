@@ -22,6 +22,40 @@ pub enum CaptureMode {
     Monitor,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    /// S3-compatible object storage: Cloudflare R2, Backblaze B2, Amazon S3, MinIO, …
+    #[default]
+    S3,
+    Drive,
+}
+
+/// A cloud storage provider. Its secret (S3 secret key or Google refresh token) is kept in
+/// Windows Credential Manager under the provider's id, never in this file.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Provider {
+    pub id: String,
+    pub kind: ProviderKind,
+    pub enabled: bool,
+    /// S3: key prefix; Google Drive: folder name.
+    pub folder: String,
+    pub endpoint: String,
+    /// Empty = derived from the endpoint.
+    pub region: String,
+    pub bucket: String,
+    pub access_key_id: String,
+    /// Base URL for public links (e.g. an R2 public bucket); empty = 7-day presigned links.
+    pub public_url: String,
+    /// Google OAuth client; empty = the one built into the release.
+    pub client_id: String,
+    /// The signed-in Google account, shown in the UI.
+    pub account: String,
+    /// Google Drive: anyone with the link can view uploaded clips.
+    pub share_links: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -51,6 +85,12 @@ pub struct Settings {
     pub excluded_games: Vec<String>,
     /// The "still running in the tray" hint was shown after the window was first closed.
     pub close_hint_shown: bool,
+    pub providers: Vec<Provider>,
+    /// Upload every new clip to all enabled providers.
+    pub auto_upload: bool,
+    /// Move the local file to the Recycle Bin once every enabled provider has it.
+    pub delete_after_upload: bool,
+    pub upload_on_metered: bool,
 }
 
 impl Default for Settings {
@@ -74,6 +114,10 @@ impl Default for Settings {
             custom_games: Vec::new(),
             excluded_games: Vec::new(),
             close_hint_shown: false,
+            providers: Vec::new(),
+            auto_upload: false,
+            delete_after_upload: false,
+            upload_on_metered: false,
         }
     }
 }

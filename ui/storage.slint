@@ -1,0 +1,401 @@
+// Storage & Upload page: local storage, cloud providers, upload settings and the upload queue.
+import { Theme, Icons, Icon, Card, CardTitle, Button, IconButton, Switch } from "widgets.slint";
+import { ScrollView, LineEdit } from "std-widgets.slint";
+
+export struct GameUsage {
+    name: string,
+    detail: string,
+    fraction: float,
+}
+
+export struct ProviderRow {
+    id: string,
+    name: string,
+    detail: string,
+    drive: bool,
+    enabled: bool,
+}
+
+// state: 0 queued, 1 uploading, 2 done, 3 failed, 4 canceled
+export struct UploadRow {
+    id: int,
+    title: string,
+    detail: string,
+    progress: float,
+    state: int,
+}
+
+export struct ProviderForm {
+    id: string,
+    drive: bool,
+    editing: bool,
+    endpoint: string,
+    region: string,
+    bucket: string,
+    access-key: string,
+    secret: string,
+    has-secret: bool,
+    folder: string,
+    public-url: string,
+    client-id: string,
+    client-secret: string,
+    builtin-client: bool,
+    share-links: bool,
+    account: string,
+    status: string,
+    error: bool,
+    busy: bool,
+}
+
+export component Bar inherits Rectangle {
+    in property <float> fraction;
+    height: 10px;
+    border-radius: 5px;
+    background: #2c2c2c;
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.fraction, 0, 1);
+        height: 100%;
+        border-radius: 5px;
+        background: Theme.accent;
+    }
+}
+
+component Field inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <string> text;
+    in property <bool> password;
+    callback edited(string);
+    spacing: 4px;
+    Text { text: root.label; color: Theme.muted; font-size: 12px; }
+    LineEdit {
+        text: root.text;
+        placeholder-text: root.placeholder;
+        input-type: root.password ? InputType.password : InputType.text;
+        accessible-label: root.label;
+        edited(t) => { root.edited(t); }
+    }
+}
+
+component ToggleRow inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> checked;
+    callback toggled(bool);
+    spacing: 12px;
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Text { text: root.text; color: Theme.text; font-size: 13px; }
+        if root.hint != "": Text { text: root.hint; color: Theme.faint; font-size: 11.5px; wrap: word-wrap; }
+    }
+    Switch { y: (parent.height - self.height) / 2; label: root.text; checked: root.checked; toggled(on) => { root.toggled(on); } }
+}
+
+component ProviderItem inherits HorizontalLayout {
+    in property <ProviderRow> item;
+    callback toggled(bool);
+    callback edit();
+    callback remove();
+    spacing: 12px;
+    padding-top: 6px;
+    padding-bottom: 6px;
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        width: 36px;
+        height: 36px;
+        border-radius: 8px;
+        background: Theme.accent-dim;
+        Icon { d: root.item.drive ? Icons.layers : Icons.cloud; color: Theme.accent; }
+    }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Text { text: root.item.name; color: Theme.text; font-size: 13.5px; font-weight: 600; overflow: elide; }
+        Text { text: root.item.detail; color: Theme.muted; font-size: 12px; overflow: elide; }
+    }
+    Switch { y: (parent.height - self.height) / 2; label: "Upload to " + root.item.name; checked: root.item.enabled; toggled(on) => { root.toggled(on); } }
+    IconButton { y: (parent.height - self.height) / 2; icon: Icons.pencil; label: "Edit " + root.item.name; clicked => { root.edit(); } }
+    IconButton { y: (parent.height - self.height) / 2; icon: Icons.trash; label: "Remove " + root.item.name; clicked => { root.remove(); } }
+}
+
+component UploadItem inherits VerticalLayout {
+    in property <UploadRow> item;
+    callback retry();
+    callback cancel();
+    callback copy-link();
+    spacing: 6px;
+    padding-top: 6px;
+    padding-bottom: 6px;
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text { text: root.item.title; color: Theme.text; font-size: 13px; overflow: elide; }
+            Text { text: root.item.detail; color: root.item.state == 3 ? Theme.danger : Theme.muted; font-size: 11.5px; overflow: elide; }
+        }
+        if root.item.state == 2: Button { text: "Copy link"; icon: Icons.open; clicked => { root.copy-link(); } }
+        if root.item.state >= 3: Button { text: "Retry"; clicked => { root.retry(); } }
+        if root.item.state <= 1: Button { text: "Cancel"; clicked => { root.cancel(); } }
+    }
+    if root.item.state == 1: Bar { height: 6px; fraction: root.item.progress; }
+}
+
+export component StoragePage inherits ScrollView {
+    in property <string> clips-size;
+    in property <string> drive-text;
+    in property <float> drive-fraction;
+    in property <[GameUsage]> usage;
+    in property <[ProviderRow]> providers;
+    in property <[UploadRow]> uploads;
+    in property <string> uploads-hint;
+    in property <bool> auto-upload;
+    in property <bool> delete-after-upload;
+    in property <bool> upload-metered;
+    callback open-folder();
+    callback change-folder();
+    callback add-provider(bool);
+    callback edit-provider(string);
+    callback remove-provider(string);
+    callback provider-toggled(string, bool);
+    callback auto-upload-toggled(bool);
+    callback delete-after-upload-toggled(bool);
+    callback upload-metered-toggled(bool);
+    callback upload-retry(int);
+    callback upload-cancel(int);
+    callback upload-link(int);
+    callback uploads-clear();
+
+    VerticalLayout {
+        padding: 28px;
+        padding-right: 22px;
+        spacing: 16px;
+        HorizontalLayout {
+            VerticalLayout {
+                spacing: 4px;
+                Text { text: "Storage & Upload"; color: Theme.text; font-size: 26px; font-weight: 700; }
+                Text { text: "Manage local storage and cloud uploads for your clips."; color: Theme.muted; font-size: 13px; }
+            }
+        }
+        Card {
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                HorizontalLayout {
+                    CardTitle { text: "Local Storage"; icon: Icons.database; horizontal-stretch: 1; }
+                    Text { text: root.clips-size; color: Theme.text; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                }
+                Bar { fraction: root.drive-fraction; }
+                Text { text: root.drive-text; color: Theme.muted; font-size: 12.5px; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Button { text: "Open clips folder"; icon: Icons.folder; clicked => { root.open-folder(); } }
+                    Button { text: "Change folder…"; clicked => { root.change-folder(); } }
+                }
+            }
+        }
+        Card {
+            VerticalLayout {
+                padding: 18px;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    CardTitle { text: "Connected Storage Providers"; icon: Icons.cloud; horizontal-stretch: 1; }
+                    Button { text: "S3 / R2 / B2"; icon: Icons.plus; clicked => { root.add-provider(false); } }
+                    Button { text: "Google Drive"; icon: Icons.plus; clicked => { root.add-provider(true); } }
+                }
+                if root.providers.length == 0: Text {
+                    text: "No providers yet, so clips stay on this PC. Add Cloudflare R2, Backblaze B2, Amazon S3 (or any S3-compatible storage) or Google Drive to upload clips.";
+                    color: Theme.muted;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                }
+                for p in root.providers: ProviderItem {
+                    item: p;
+                    toggled(on) => { root.provider-toggled(p.id, on); }
+                    edit => { root.edit-provider(p.id); }
+                    remove => { root.remove-provider(p.id); }
+                }
+            }
+        }
+        Card {
+            VerticalLayout {
+                padding: 18px;
+                spacing: 6px;
+                HorizontalLayout {
+                    CardTitle { text: "Uploads"; icon: Icons.layers; horizontal-stretch: 1; }
+                    if root.uploads.length > 0: Button { text: "Clear finished"; clicked => { root.uploads-clear(); } }
+                }
+                if root.uploads-hint != "": Text { text: root.uploads-hint; color: Theme.accent; font-size: 12.5px; wrap: word-wrap; }
+                if root.uploads.length == 0: Text { text: "Nothing uploaded yet. Use Upload in a clip's menu, or turn on automatic uploads."; color: Theme.muted; font-size: 12.5px; wrap: word-wrap; }
+                for u in root.uploads: UploadItem {
+                    item: u;
+                    retry => { root.upload-retry(u.id); }
+                    cancel => { root.upload-cancel(u.id); }
+                    copy-link => { root.upload-link(u.id); }
+                }
+            }
+        }
+        Card {
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                CardTitle { text: "Upload Settings"; icon: Icons.bolt; }
+                ToggleRow { text: "Automatically upload new clips"; hint: "To every enabled provider, right after a clip is saved."; checked: root.auto-upload; toggled(on) => { root.auto-upload-toggled(on); } }
+                ToggleRow { text: "Auto-delete local copy after successful upload"; hint: "Moves the clip to the Recycle Bin once every enabled provider has it."; checked: root.delete-after-upload; toggled(on) => { root.delete-after-upload-toggled(on); } }
+                ToggleRow { text: "Upload when on metered connection"; checked: root.upload-metered; toggled(on) => { root.upload-metered-toggled(on); } }
+            }
+        }
+        Card {
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                CardTitle { text: "Space by game"; icon: Icons.gamepad; }
+                if root.usage.length == 0: Text { text: "No clips yet."; color: Theme.muted; font-size: 13px; }
+                for u in root.usage: VerticalLayout {
+                    padding-top: 4px;
+                    padding-bottom: 6px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        Text { text: u.name; color: Theme.text; font-size: 13px; horizontal-stretch: 1; overflow: elide; }
+                        Text { text: u.detail; color: Theme.muted; font-size: 12px; }
+                    }
+                    Bar { height: 6px; fraction: u.fraction; }
+                }
+            }
+        }
+    }
+}
+
+// Modal editor for one provider.
+export component ProviderDialog inherits Rectangle {
+    in-out property <ProviderForm> form;
+    callback test();
+    callback save();
+    callback sign-in();
+    callback cancel();
+    background: #000000a0;
+    TouchArea { }  // blocks clicks to the page behind
+    Rectangle {
+        width: min(560px, root.width - 40px);
+        height: min(box.preferred-height, root.height - 40px);
+        border-radius: 12px;
+        background: #1c1c1c;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #000000b0;
+        box := VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+            Text {
+                text: (root.form.editing ? "Edit " : "Add ") + (root.form.drive ? "Google Drive" : "S3-compatible storage");
+                color: Theme.text;
+                font-size: 17px;
+                font-weight: 700;
+            }
+            if !root.form.drive: VerticalLayout {
+                spacing: 10px;
+                Text {
+                    text: "Cloudflare R2: https://<account id>.r2.cloudflarestorage.com · Backblaze B2: https://s3.<region>.backblazeb2.com · Amazon S3: https://s3.<region>.amazonaws.com";
+                    color: Theme.faint;
+                    font-size: 11.5px;
+                    wrap: word-wrap;
+                }
+                Field { label: "Endpoint URL"; placeholder: "https://…"; text: root.form.endpoint; edited(t) => { root.form.endpoint = t; } }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Field { label: "Bucket"; text: root.form.bucket; edited(t) => { root.form.bucket = t; } }
+                    Field { label: "Region"; placeholder: "from the endpoint"; text: root.form.region; edited(t) => { root.form.region = t; } }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Field { label: "Access key ID"; text: root.form.access-key; edited(t) => { root.form.access-key = t; } }
+                    Field {
+                        label: "Secret access key";
+                        password: true;
+                        placeholder: root.form.has-secret ? "saved (leave empty to keep)" : "";
+                        text: root.form.secret;
+                        edited(t) => { root.form.secret = t; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Field { label: "Folder"; placeholder: "ClipZero"; text: root.form.folder; edited(t) => { root.form.folder = t; } }
+                    Field { label: "Public URL (optional)"; placeholder: "https://clips.example.com"; text: root.form.public-url; edited(t) => { root.form.public-url = t; } }
+                }
+                Text {
+                    text: "Without a public URL, Copy link gives a private link that works for 7 days. The secret key is stored in Windows Credential Manager.";
+                    color: Theme.faint;
+                    font-size: 11.5px;
+                    wrap: word-wrap;
+                }
+            }
+            if root.form.drive: VerticalLayout {
+                spacing: 10px;
+                if !root.form.builtin-client: Text {
+                    text: "This build has no Google OAuth client built in. Create one in Google Cloud Console (APIs & Services › Credentials › OAuth client ID, type Desktop app, with the Google Drive API enabled) and enter it here.";
+                    color: Theme.faint;
+                    font-size: 11.5px;
+                    wrap: word-wrap;
+                }
+                if !root.form.builtin-client: HorizontalLayout {
+                    spacing: 10px;
+                    Field { label: "Client ID"; text: root.form.client-id; edited(t) => { root.form.client-id = t; } }
+                    Field {
+                        label: "Client secret";
+                        password: true;
+                        placeholder: root.form.has-secret ? "saved (leave empty to keep)" : "";
+                        text: root.form.client-secret;
+                        edited(t) => { root.form.client-secret = t; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: root.form.account != "" ? "Signed in as " + root.form.account : "Not signed in";
+                        color: root.form.account != "" ? Theme.text : Theme.muted;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: root.form.account != "" ? "Sign in again" : "Sign in with Google";
+                        primary: root.form.account == "";
+                        enabled: !root.form.busy;
+                        clicked => { root.sign-in(); }
+                    }
+                }
+                Field { label: "Folder"; placeholder: "ClipZero"; text: root.form.folder; edited(t) => { root.form.folder = t; } }
+                ToggleRow {
+                    text: "Anyone with the link can view uploads";
+                    hint: "Otherwise only your Google account can open the links.";
+                    checked: root.form.share-links;
+                    toggled(on) => { root.form.share-links = on; }
+                }
+                Text {
+                    text: "ClipZero only gets access to the files it uploads (drive.file). The sign-in token is stored in Windows Credential Manager.";
+                    color: Theme.faint;
+                    font-size: 11.5px;
+                    wrap: word-wrap;
+                }
+            }
+            if root.form.status != "": Text {
+                text: root.form.status;
+                color: root.form.error ? Theme.danger : Theme.ok;
+                font-size: 12.5px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                Button { text: "Cancel"; clicked => { root.cancel(); } }
+                if !root.form.drive: Button { text: root.form.busy ? "Testing…" : "Test connection"; enabled: !root.form.busy; clicked => { root.test(); } }
+                Button { text: "Save"; primary: true; enabled: !root.form.busy; clicked => { root.save(); } }
+            }
+        }
+    }
+}
