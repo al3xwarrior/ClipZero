@@ -8,14 +8,29 @@ Record in the background, press a hotkey, keep the last few seconds of gameplay.
 **No ads. No subscriptions. No watermarks. No accounts. No telemetry. No hosted backend.**
 Your clips stay on your machine, or go to storage *you* own.
 
-> **Status: early development (milestones 1–8 of 10 done).** ClipZero runs in
+> **Status: early development (milestones 1–8 of 10 done; 9 and 10 in progress).** ClipZero runs in
 > the system tray, detects games, keeps a replay buffer with game audio
 > (and optionally your microphone) and saves clips on a hotkey. The main window
 > has a clip library with a built-in player and lossless trimming, a game list,
 > settings, and uploads to your own S3-compatible storage (AWS S3, Cloudflare R2,
 > Backblaze B2…) or Google Drive. Google Drive is not yet tested against Google
-> itself, and there is no installer yet. See [DEVELOPMENT.md](DEVELOPMENT.md)
-> for exactly what works.
+> itself. See [DEVELOPMENT.md](DEVELOPMENT.md) for exactly what works.
+
+## Install
+
+Download `ClipZero-Setup-x.y.z.exe` from the
+[latest release](https://github.com/OWNER/clipzero/releases/latest) and run it. It installs
+for your user only (no admin prompt), adds ClipZero to the Start menu, and can start it with
+Windows. Uninstall from *Settings › Apps*; your clips are kept. A portable `.zip` is there too.
+
+The installer is not code-signed yet, so Windows may show "Windows protected your PC" the first
+time: click *More info › Run anyway*.
+
+**Updates:** once a day ClipZero checks `clipzero.app` for a new version. The request carries no
+ID or usage data, and you can turn it off in *Settings › About*. When an update is available,
+Home shows an **Update** button. Nothing installs until you click it, and never while a game is
+being recorded. Updates are signed; ClipZero refuses any installer that doesn't match the
+release key.
 
 ![UI concept](docs/ui-concept.webp)
 
@@ -99,6 +114,7 @@ ClipZero is not running:
 | `excluded_games` | `[]` | Executables never to record, e.g. `["javaw.exe"]` |
 | `providers` | `[]` | Storage providers (edit them on the Storage page; secrets are not stored here) |
 | `auto_upload` / `delete_after_upload` / `upload_on_metered` | `false` | Upload settings |
+| `check_updates` | `true` | Daily update check (Settings › About) |
 
 The built-in game list is [src/games.json](src/games.json); additions welcome.
 Recording changes apply from the next game session; everything else applies immediately.
@@ -168,10 +184,13 @@ For meaningful benchmark numbers, run `bench.ps1` without `-Load` while a game i
 `%APPDATA%\ClipZero\clipzero.log` — local only, never uploaded. Includes a
 diagnostics line (CPU, memory, dropped frames, buffer size) every minute while recording.
 
-## Packaging
+## Packaging and releases
 
-For now, `cargo build --release` produces self-contained executables (no
-runtime DLLs beyond what ships with Windows). An installer is planned for milestone 10.
+`cargo build --release` produces self-contained executables (no runtime DLLs
+beyond what ships with Windows). `scriptselease.ps1` builds the installer
+(Inno Setup), the portable zip and the signed update manifest; pushing a
+`v*` tag does the same on GitHub Actions and publishes the release. See
+[docs/RELEASING.md](docs/RELEASING.md).
 
 ## Contributing
 

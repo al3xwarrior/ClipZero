@@ -2,3 +2,5 @@
 /.superlite
 # Test recordings made from the repo root
 /*.mp4
+/dist
+*signing-key*

@@ -85,6 +85,23 @@ pub fn split_url(url: &str) -> Result<(bool, &str, u16, String), Error> {
 
 /// Sends a request. `progress(sent)` is called while the body uploads; returning false cancels.
 pub fn request(method: &str, url: &str, headers: &[(&str, String)], body: &[u8], progress: &mut dyn FnMut(u64) -> bool) -> Result<Response, Error> {
+    send(method, url, headers, body, progress, &mut |_, _| true)
+}
+
+/// Sends a request without a body. `progress(received, total)` is called while the answer
+/// downloads (`total` is 0 if the server did not say); returning false cancels.
+pub fn request_download(method: &str, url: &str, headers: &[(&str, String)], progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<Response, Error> {
+    send(method, url, headers, &[], &mut |_| true, progress)
+}
+
+fn send(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    progress: &mut dyn FnMut(u64) -> bool,
+    received: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<Response, Error> {
     let (secure, host, port, path) = split_url(url)?;
     unsafe {
         let connect = WinHttpConnect(session()?, &HSTRING::from(host), port, 0);
@@ -133,6 +150,10 @@ pub fn request(method: &str, url: &str, headers: &[(&str, String)], body: &[u8],
             Err(_) => String::new(),
         };
 
+        let total = headers
+            .lines()
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok()))
+            .unwrap_or(0u64);
         let mut body = Vec::new();
         loop {
             let mut avail = 0;
@@ -145,6 +166,9 @@ pub fn request(method: &str, url: &str, headers: &[(&str, String)], body: &[u8],
             let mut n = 0;
             WinHttpReadData(req.0, body[start..].as_mut_ptr() as _, avail, &mut n).map_err(|_| net_error(host))?;
             body.truncate(start + n as usize);
+            if !received(body.len() as u64, total) {
+                return Err(Canceled.into());
+            }
         }
         Ok(Response { status: status as u16, headers, body })
     }

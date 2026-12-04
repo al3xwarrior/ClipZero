@@ -169,6 +169,14 @@ pub(crate) struct App {
     /// Space used per provider id, measured when the Storage page opens.
     pub(crate) usage: HashMap<String, Result<u64, String>>,
     pub(crate) upload_waiting: bool,
+    /// A newer version, once a check found one.
+    pub(crate) update: Option<crate::update::Update>,
+    /// Update status for Settings › About ("", "Checking…", "Downloading… 40%", an error…).
+    pub(crate) update_status: String,
+    pub(crate) update_busy: bool,
+    /// The last notification announced an update, so clicking it opens Settings.
+    update_toast: std::cell::Cell<bool>,
+    update_timer: slint::Timer,
 }
 
 /// Runs the background app until the user exits it. Returns the process exit code.
@@ -186,6 +194,11 @@ pub fn run() -> i32 {
                 let _ = PostMessageW(Some(h), WM_SECOND_INSTANCE, WPARAM(0), LPARAM(0));
             }
             return 0;
+        }
+        // Matches the installer's Start-menu shortcut, so notifications are titled "ClipZero".
+        // Without that shortcut (a portable or self-built copy) Windows would not show them.
+        if crate::update::installed() {
+            let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(&windows::core::HSTRING::from(crate::update::APP_ID));
         }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
@@ -229,7 +242,12 @@ unsafe fn create_app() -> windows::core::Result<()> {
         let icon = |size: i32| CreateIconFromResourceEx(ICON_PNG, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR);
         let small_icon = icon(GetSystemMetrics(SM_CXSMICON))?;
         let large_icon = icon(GetSystemMetrics(SM_CXICON))?;
-        let (settings, settings_error) = Settings::load();
+        let (mut settings, settings_error) = Settings::load();
+        // The Run key is the truth at startup: the installer or the user may have changed it.
+        if settings_error.is_none() && settings.launch_on_startup != autostart::is_enabled() {
+            settings.launch_on_startup = !settings.launch_on_startup;
+            let _ = settings.save();
+        }
         let event_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_win_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
         let uploads = Uploads::spawn(app_dir().join("uploads.db"), settings.clone(), |u| {
@@ -255,6 +273,11 @@ unsafe fn create_app() -> windows::core::Result<()> {
             upload_waiting: false,
             ui: None,
             problem: None,
+            update: None,
+            update_status: String::new(),
+            update_busy: false,
+            update_toast: Default::default(),
+            update_timer: slint::Timer::default(),
         };
         app.add_tray_icon();
         app.apply_settings();
@@ -267,6 +290,9 @@ unsafe fn create_app() -> windows::core::Result<()> {
         if !std::env::args().any(|a| a == "--background") {
             app.show_window(None);
         }
+        // Daily update check, the first shortly after startup so it doesn't slow it down.
+        app.update_timer.start(slint::TimerMode::Repeated, Duration::from_secs(24 * 3600), || with_app(|a| a.check_for_update(false)));
+        slint::Timer::single_shot(Duration::from_secs(20), || with_app(|a| a.check_for_update(false)));
         APP.with(|a| *a.borrow_mut() = Some(app));
         // A game may already be running in the foreground.
         let _ = PostMessageW(Some(hwnd), WM_FOREGROUND, WPARAM(GetForegroundWindow().0 as usize), LPARAM(0));
@@ -351,6 +377,7 @@ impl App {
             WM_TRAY => match lparam.0 as u32 & 0xffff {
                 // Left click (or Enter) on the tray icon.
                 NIN_SELECT | NIN_KEYSELECT => self.show_window(None),
+                NIN_BALLOONUSERCLICK if self.update_toast.get() => self.show_window(Some(0)), // Home shows the update banner
                 NIN_BALLOONUSERCLICK => match &self.last_clip {
                     Some(p) => open_in_explorer(p, true),
                     None => self.open_clips_folder(),
@@ -714,6 +741,106 @@ impl App {
         }
     }
 
+    /// Looks for a new version in the background. `manual`: asked from Settings, so report
+    /// "up to date" and errors, and check even if automatic checks are off.
+    pub(crate) fn check_for_update(&mut self, manual: bool) {
+        if self.update_busy || (!manual && !self.settings.check_updates) {
+            return;
+        }
+        self.update_busy = true;
+        if manual {
+            self.update_status = "Checking for updates…".into();
+        }
+        self.show_update();
+        std::thread::spawn(move || {
+            let result = crate::update::check().map_err(|e| e.to_string());
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.on_update_checked(result, manual)));
+        });
+    }
+
+    fn on_update_checked(&mut self, result: Result<Option<crate::update::Update>, String>, manual: bool) {
+        self.update_busy = false;
+        match result {
+            Ok(Some(u)) => {
+                self.update_status = format!("ClipZero {} is available.", u.version);
+                if self.settings.update_notified != u.version {
+                    log(format!("update available: {}", u.version));
+                    self.notify(&format!("ClipZero {} is available", u.version), "Click to see what's new and update.", false);
+                    self.update_toast.set(true);
+                    let v = u.version.clone();
+                    self.update_settings(|s| s.update_notified = v);
+                }
+                self.update = Some(u);
+            }
+            Ok(None) => {
+                self.update = None;
+                self.update_status = if manual { format!("ClipZero {} is up to date.", env!("CARGO_PKG_VERSION")) } else { String::new() };
+            }
+            Err(e) => {
+                log(format!("update check failed: {e}"));
+                self.update_status = if manual { format!("Couldn't check for updates: {e}") } else { String::new() };
+            }
+        }
+        self.show_update();
+    }
+
+    /// Downloads and runs the installer, then exits so it can replace ClipZero.
+    pub(crate) fn install_update(&mut self) {
+        let Some(u) = self.update.clone() else { return };
+        if self.update_busy {
+            return;
+        }
+        if !crate::update::installed() {
+            // A portable or self-built copy: the installer would put a second copy elsewhere.
+            crate::cloud::http::open_browser(if u.page.is_empty() { &u.url } else { &u.page });
+            return;
+        }
+        if self.rec.is_some() {
+            self.update_status = "Updates install when no game is being recorded.".into();
+            return self.show_update();
+        }
+        self.update_busy = true;
+        self.update_status = "Downloading the update…".into();
+        self.show_update();
+        std::thread::spawn(move || {
+            let mut last = 0;
+            let result = crate::update::download(&u, &mut |done, total| {
+                let pct = (done * 100).checked_div(total).unwrap_or(0);
+                if pct >= last + 5 {
+                    last = pct;
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_app(move |a| {
+                            a.update_status = format!("Downloading the update… {pct}%");
+                            a.show_update();
+                        })
+                    });
+                }
+                true
+            });
+            let result = result.and_then(|path| crate::update::install(&path)).map_err(|e| e.to_string());
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(move |a| match result {
+                    Ok(()) => {
+                        log(format!("installing update {}", u.version));
+                        a.command(ID_EXIT);
+                    }
+                    Err(e) => {
+                        log(format!("update failed: {e}"));
+                        a.update_busy = false;
+                        a.update_status = format!("Update failed: {e}");
+                        a.show_update();
+                    }
+                })
+            });
+        });
+    }
+
+    fn show_update(&self) {
+        if let Some(ui) = &self.ui {
+            ui.show_update(self.update.as_ref().map(|u| u.version.as_str()), self.update.as_ref().map_or("", |u| u.notes.as_str()), &self.update_status, self.update_busy);
+        }
+    }
+
     /// Opens the main window (on `page`, if given) or brings it to the front.
     fn show_window(&mut self, page: Option<i32>) {
         if self.ui.is_none() {
@@ -726,6 +853,7 @@ impl App {
                     });
                     ui.show_uploads(&self.settings, &self.jobs, &self.usage, self.upload_waiting);
                     self.ui = Some(ui);
+                    self.show_update();
                 }
                 Err(e) => return log(format!("cannot open window: {e}")),
             }
@@ -799,6 +927,7 @@ impl App {
         if !self.settings.notifications && !important {
             return;
         }
+        self.update_toast.set(false);
         let mut nid = self.icon_data();
         nid.uFlags = NIF_INFO;
         wide_copy(&mut nid.szInfoTitle, title);

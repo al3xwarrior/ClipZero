@@ -39,6 +39,7 @@ export struct UiSettings {
     auto-upload: bool,
     delete-after-upload: bool,
     upload-metered: bool,
+    check-updates: bool,
 }
 
 component NavItem inherits Rectangle {
@@ -168,6 +169,13 @@ export component MainWindow inherits Window {
 
     in-out property <int> page: 0;
     in property <string> version;
+    // Newer version found by the update check ("" if none), its notes and the check's status.
+    in property <string> update-version;
+    in property <string> update-notes;
+    in property <string> update-status;
+    in property <bool> update-busy;
+    // Installed by the installer: the update installs itself; otherwise the release page opens.
+    in property <bool> update-installs;
     // 0 idle, 1 recording, 2 paused, 3 problem
     in property <int> status-kind;
     in property <string> status-text;
@@ -235,6 +243,8 @@ export component MainWindow inherits Window {
     callback change-folder();
     callback open-folder();
     callback open-logs();
+    callback check-update();
+    callback install-update();
     // Leaving the player page (Back, Escape or the sidebar) stops playback.
     callback player-stopped();
     changed page => {
@@ -332,6 +342,33 @@ export component MainWindow inherits Window {
                         paused: root.status-kind == 2;
                         quick-clip => { root.quick-clip(); }
                         pause-toggled => { root.pause-toggled(); }
+                    }
+                }
+                if root.update-version != "": Card {
+                    HorizontalLayout {
+                        padding: 14px;
+                        padding-left: 18px;
+                        spacing: 10px;
+                        Icon { y: (parent.height - self.height) / 2; d: Icons.download; width: 20px; height: 20px; color: Theme.accent; }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { text: "ClipZero " + root.update-version + " is available"; color: Theme.text; font-size: 13.5px; font-weight: 600; }
+                            Text {
+                                text: root.update-status != "" && root.update-busy ? root.update-status
+                                    : root.update-installs && root.recording ? "Updates install when no game is being recorded."
+                                    : root.update-notes;
+                                color: Theme.muted;
+                                font-size: 12.5px;
+                                overflow: elide;
+                            }
+                        }
+                        Button {
+                            text: root.update-installs ? "Update to " + root.update-version : "Download " + root.update-version;
+                            primary: true;
+                            enabled: !root.update-busy && !(root.update-installs && root.recording);
+                            clicked => { root.install-update(); }
+                        }
                     }
                 }
                 HorizontalLayout {
@@ -664,6 +701,31 @@ export component MainWindow inherits Window {
                             spacing: 10px;
                             CardTitle { text: "About"; icon: Icons.info; }
                             Text { text: "ClipZero " + root.version + " · free and open source (MIT). No account, no telemetry: clips stay on this PC."; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+                            SettingRow {
+                                label: "Check for updates automatically";
+                                hint: "Asks clipzero.app once a day. Nothing about you or your clips is sent. Updates install only when you click Update.";
+                                Switch { y: (parent.height - self.height) / 2; label: "Check for updates automatically"; checked: root.settings.check-updates; toggled(on) => { root.settings.check-updates = on; root.settings-changed(); } }
+                            }
+                            if root.update-version != "": Text { text: "What's new in " + root.update-version + ": " + root.update-notes; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                if root.update-version != "": Button {
+                                    text: root.update-installs ? "Update to " + root.update-version : "Download " + root.update-version;
+                                    icon: Icons.download;
+                                    primary: true;
+                                    enabled: !root.update-busy && !(root.update-installs && root.recording);
+                                    clicked => { root.install-update(); }
+                                }
+                                Button { text: "Check for updates"; enabled: !root.update-busy; clicked => { root.check-update(); } }
+                                Text {
+                                    text: root.update-installs && root.recording && root.update-version != "" ? "Updates install when no game is being recorded." : root.update-status;
+                                    color: Theme.muted;
+                                    font-size: 12.5px;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
                             HorizontalLayout {
                                 alignment: start;
                                 Button { text: "Open log folder"; icon: Icons.open; clicked => { root.open-logs(); } }

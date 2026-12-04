@@ -161,6 +161,8 @@ impl Ui {
         });
         window.on_open_folder(|| with_app(|a| a.open_clips_folder()));
         window.on_open_logs(|| crate::app::open_in_explorer(&app_dir(), false));
+        window.on_check_update(|| with_app(|a| a.check_for_update(true)));
+        window.on_install_update(|| with_app(|a| a.install_update()));
 
         let actions = window.global::<ClipActions>();
         actions.on_play(|path| with_ui(move |ui| ui.play(PathBuf::from(path.as_str()))));
@@ -557,6 +559,16 @@ impl Ui {
     }
 
     /// Shows providers, upload settings hint and the upload queue on the Storage page.
+    /// Settings › About: `version` is the newer version, if any.
+    pub fn show_update(&self, version: Option<&str>, notes: &str, status: &str, busy: bool) {
+        let w = &self.window;
+        w.set_update_version(version.unwrap_or_default().into());
+        w.set_update_notes(notes.into());
+        w.set_update_status(status.into());
+        w.set_update_busy(busy);
+        w.set_update_installs(crate::update::installed());
+    }
+
     pub fn show_uploads(&self, settings: &Settings, jobs: &[Job], usage: &HashMap<String, Result<u64, String>>, waiting: bool) {
         let providers: Vec<ProviderRow> = settings
             .providers
@@ -762,6 +774,7 @@ impl Ui {
             auto_upload: s.auto_upload,
             delete_after_upload: s.delete_after_upload,
             upload_metered: s.upload_on_metered,
+            check_updates: s.check_updates,
         });
         let mb = s.bitrate_mbps as f64 * (s.replay_seconds + 1) as f64 / 8.0;
         w.set_buffer_hint(format!("Kept in memory while a game runs: about {mb:.0} MB.").into());
@@ -812,6 +825,7 @@ impl Ui {
             auto_upload: u.auto_upload,
             delete_after_upload: u.delete_after_upload,
             upload_on_metered: u.upload_metered,
+            check_updates: u.check_updates,
             ..base.clone()
         }
     }

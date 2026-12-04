@@ -27,3 +27,4 @@ pub mod session;
 pub mod settings;
 pub mod trim;
 pub mod ui;
+pub mod update;

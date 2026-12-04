@@ -91,6 +91,10 @@ pub struct Settings {
     /// Move the local file to the Recycle Bin once every enabled provider has it.
     pub delete_after_upload: bool,
     pub upload_on_metered: bool,
+    /// Look for a new version at startup and once a day (installs only when asked).
+    pub check_updates: bool,
+    /// The newest version already announced in a notification, so it is announced once.
+    pub update_notified: String,
 }
 
 impl Default for Settings {
@@ -118,6 +122,8 @@ impl Default for Settings {
             auto_upload: false,
             delete_after_upload: false,
             upload_on_metered: false,
+            check_updates: true,
+            update_notified: String::new(),
         }
     }
 }

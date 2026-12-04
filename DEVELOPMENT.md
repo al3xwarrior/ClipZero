@@ -15,8 +15,8 @@ Update it in the same commit as the change it describes.
 | 6 | Desktop UI (Slint) and clip library (SQLite, thumbnails) | **Done** |
 | 7 | Playback and trimming | **Done** |
 | 8 | Storage providers (local, S3-compatible/R2/B2, Google Drive) | **Done** (Google Drive not yet verified against Google, see Verification) |
-| 9 | Performance optimization and compatibility testing | In progress |
-| 10 | Windows installer and release builds | Planned |
+| 9 | Performance optimization and compatibility testing | In progress (wider hardware testing by the maintainer and testers) |
+| 10 | Windows installer and release builds | **Built and tested locally**; the GitHub workflow has not run yet (no repository), and clipzero.app does not serve `update.json` yet |
 
 ## What works today
 
@@ -47,9 +47,14 @@ Update it in the same commit as the change it describes.
 - **Storage providers** (`src/cloud/`): S3-compatible storage (AWS S3, Cloudflare R2, Backblaze B2, MinIO…; SigV4, path-style except `*.amazonaws.com`) and Google Drive (OAuth with PKCE and a loopback redirect, scope `drive.file`, uploads into a "ClipZero" folder). HTTP is WinHTTP (system TLS, certificates and proxy), hashing is BCrypt, secrets are in Windows Credential Manager (`ClipZero/<provider id>`), never in `settings.json`.
 - **Upload queue** (`src/cloud/uploads.rs`): one worker thread, jobs in SQLite (`%APPDATA%\ClipZero\uploads.db`) so they survive restarts. S3: one PUT up to 8 MiB, multipart above (8 MiB parts; aborted on failure or cancel). Drive: resumable upload in 8 MiB chunks, resumed after an error from the last byte Google confirmed. S3 requests are tried up to 3 times on network errors, 5xx and 429 (2 s, 4 s back-off); Drive, after a network error or 5xx, waits and asks Google where to resume (up to 3 times). Links: presigned S3 URL (7 days) or a configured public URL; Drive "anyone with the link" if enabled. Metered connections pause uploads unless allowed. *Delete after upload* moves the local file to the Recycle Bin once every enabled provider has it.
 
+- **Installer** (`installer/clipzero.iss`, Inno Setup 6): per-user install into `%LOCALAPPDATA%\Programs\ClipZero` (no admin prompt), Start-menu shortcut with AppUserModelID `ClipZero.ClipZero` (notifications are then titled "ClipZero"), optional desktop shortcut and "start with Windows" (first install only), Apps & features entry. It closes a running ClipZero through the tray's Exit command, so a clip being saved is finished first. The uninstaller removes the Run value and asks before deleting `%APPDATA%\ClipZero`; clips are never deleted.
+- **Updater** (`src/update.rs`): daily check of `https://clipzero.app/update.json` (20 s after start, then every 24 h; off-switch in Settings › About). The manifest is signed with ECDSA P-256 (BCrypt) over version + installer SHA-256; the public key is built in. When an update is available: one notification per version, a banner on Home and a button in Settings › About. Clicking it downloads the installer (following GitHub's redirects), checks the hash, runs it with `/SILENT` and exits; the installer restarts ClipZero. It is disabled while recording. Copies that were not installed open the release page instead.
+- **Release builds** (`scripts/release.ps1`, `.github/workflows/release.yml`, `docs/RELEASING.md`): version info and icon embedded in the exe (`build.rs`); a `v*` tag builds the installer, portable zip, signed `update.json` and checksums, and publishes a GitHub release (pre-release for `-suffix` tags).
+- At startup the "Launch on Windows startup" setting is read from the Run key, so the installer's choice (or a change made elsewhere) is respected.
+
 **`clipzero-record.exe`** (`src/bin/clipzero-record.rs`): runs one full session on the primary monitor for N seconds, prints diagnostics every second and saves the buffer. Used by `scripts/bench.ps1`.
 
-Not implemented yet (do not assume otherwise): frame-accurate trimming (cuts start at a keyframe), storage limits/auto-cleanup, a library view of cloud-only clips, HEVC/AV1, a software-encoder fallback, an installer.
+Not implemented yet (do not assume otherwise): frame-accurate trimming (cuts start at a keyframe), storage limits/auto-cleanup, a library view of cloud-only clips, HEVC/AV1, a software-encoder fallback, code signing.
 
 ## Verification
 
@@ -57,7 +62,7 @@ All on the machine below. Test content came from FFmpeg (flash + beep at the sam
 
 | Check | Result |
 |-------|--------|
-| Unit tests (`cargo test`) | 22 pass (4 more are `#[ignore]` integration tests, below). Added in M7–M8: trim (keyframe start, 3 tracks, header duration), player PCM alignment/fit, SigV4 against AWS's documented examples, SHA-256/HMAC/base64url vectors, Credential Manager round-trip, URL splitting. Earlier: NAL/AVCC conversion, multi-track MP4 round-trip, ring-buffer bounds (incl. empty buffer, audio before first frame, no further keyframes), audio drift correction branches, real AAC encoder frame count/timing, settings parsing (partial file, clamping, BOM, broken file untouched), hotkey parsing, game matching, library index (scan, skip broken/non-MP4 files, rename, forget deleted, folder change), clip titles/formatting, hotkey capture from key presses |
+| Unit tests (`cargo test`) | 24 pass (4 more are `#[ignore]` integration tests, below). Added in M7–M8: trim (keyframe start, 3 tracks, header duration), player PCM alignment/fit, SigV4 against AWS's documented examples, SHA-256/HMAC/base64url vectors, Credential Manager round-trip, URL splitting. Earlier: NAL/AVCC conversion, multi-track MP4 round-trip, ring-buffer bounds (incl. empty buffer, audio before first frame, no further keyframes), audio drift correction branches, real AAC encoder frame count/timing, settings parsing (partial file, clamping, BOM, broken file untouched), hotkey parsing, game matching, library index (scan, skip broken/non-MP4 files, rename, forget deleted, folder change), clip titles/formatting, hotkey capture from key presses |
 | Window, driven through UI Automation (no mouse/keyboard) | 20 checks pass: window opens on launch; game switch writes/removes the exclusion; fps dropdown and mic switch save `settings.json`; search narrows 6 → 1 and back; rename renames the file and the card; delete moves the file to the Recycle Bin and removes the card; closing destroys the window but not the app; tray Open reopens it; Exit quits |
 | Library at scale | 300 clips: first scan shown in 0.6 s, cached index in 0.3 s; only the 6 visible cards are built; 20 MB private memory with the Library open |
 | Replay length | 8 s buffer → 8.10 s clip; 10 s buffer → 10.8 s clip (always within [X, X+1 s]) |
@@ -79,6 +84,8 @@ All on the machine below. Test content came from FFmpeg (flash + beep at the sam
 | Real services, fake credentials (`real_services_reject_fake_credentials`) | AWS answers `S3 error 403 InvalidAccessKeyId`, Google `invalid_client`: TLS, signing and error mapping work against the real endpoints |
 | Encoder memory and surface reuse (`memory_by_stage`, ignored test) | 300 frames of a blank texture: at most 2 frames in flight, 4 surfaces used; asserts a surface is never reused while its frame is in the encoder |
 | Frame order after the surface change (M9 smoke clip) | the flash in the test video starts every 60 frames (±1, ffplay's jitter) across the clip; the one split flash lines up with the mid-recording window resize; decodes clean |
+| Updater signatures (unit tests) | key generation, sign/verify round trip; a raised version, another key, a flipped bit and a missing signature are all refused; version ordering (0.10.0 > 0.9.3) |
+| Install → update → uninstall (scripted, local update server) | 21 checks pass: silent install of 0.1.0 per user (exe version, Start-menu shortcut, uninstall entry, Run value from the startup task, app started and adopted the startup choice); the update check offers 0.1.1 on Home and records it as announced; clicking *Update to 0.1.1* exits ClipZero, the installer runs, 0.1.1 starts from the same path (log: "installing update 0.1.1", "ClipZero 0.1.1 started"), the Run value is kept, and nothing more is offered; uninstall closes ClipZero and removes files, shortcut, uninstall entry and Run value, and keeps settings |
 | Real game, under GPU load | Roblox recorded by window capture at 1920×1200 60 fps: 3,601 frames encoded, 0 dropped, 0.57% CPU, 274–286 MB private memory with a full 31 s / 74 MB buffer (window open) |
 
 **Not verified (no way to trigger here):** recovery from audio device unplug or default-device switch, recovery from GPU device loss, the forced-keyframe path (Intel honours the GOP), NVIDIA/AMD encoders, games with anti-cheat or exclusive fullscreen, Windows 10, uploads to real S3/R2/B2 buckets with real keys, **Google Drive against Google** (needs an OAuth client and a Google sign-in; only the mock and the `invalid_client` answer are tested).
@@ -234,9 +241,24 @@ app flow treats it as public; PKCE protects the exchange). Builds can embed one
 with `CLIPZERO_GOOGLE_CLIENT_ID`/`_SECRET`; otherwise the Storage page asks for
 a client ID and secret from the user's Google Cloud project.
 
+**ADR-20: Inno Setup, per-user, for the installer.** One script and one `setup.exe`, with no
+admin prompt, which suits an app that only writes to the user's profile. Silent mode makes it
+usable as the update payload. WiX/MSI is heavier and aimed at managed deployment. MSIX sandboxing
+complicates the global hotkey, autostart and capture. A portable zip covers no-installer users.
+
+**ADR-21: Own updater: a signed manifest, installs only on request.** About 200 lines on the
+existing WinHTTP and BCrypt code, instead of a framework such as Velopack. The installer is a few
+MB, so delta updates aren't worth it. The signature, not the server, is what's trusted, so the
+manifest can be served from the website, from GitHub, or redirected between them. The release key
+signs version + hash so an old release can't be passed off as newer.
+
 ## Known issues and limitations
 
-- **Notifications are titled "clipzero.exe"**, because Windows names toasts after the app's Start-menu shortcut and AppUserModelID. The installer (M10) will add both.
+- **Notifications are titled "clipzero.exe" in portable or self-built copies**, because Windows names toasts after the app's Start-menu shortcut and AppUserModelID; only installed copies have both. The installed title has not been checked visually.
+- **Releases are not code-signed**: SmartScreen warns on first run (docs/RELEASING.md).
+- **The updater compares numbers only**: `0.2.0-beta.1` and `0.2.0-beta.2` count as the same version.
+- **Losing the update signing key** means installed copies can't be updated automatically; users would need to install a release signed with a new key by hand once.
+- **Not tested:** the installer's interactive wizard and uninstall prompt (only silent runs were scripted), and the GitHub workflow itself.
 - **Exclusive-fullscreen games** that bypass DWM may capture as black in window mode. Workaround: `"capture": "monitor"`. Not seen yet, because no real game has been tested.
 - **The global hotkey is swallowed system-wide**: the game no longer receives F8. This is inherent to `RegisterHotKey`; change `hotkey` if a game needs the key.
 - **Default-device changes** are detected by a 2 s check (`shortcut:` in `audio.rs`), so up to 2 s may come from the old device.
@@ -262,10 +284,11 @@ a client ID and secret from the user's Google Cloud project.
 - **H.264 level limits:** monitors above 4096 px wide, e.g. 5120×1440, likely need `height` set or HEVC (planned).
 - The built-in game executable names come from common knowledge and are **not individually verified**. Corrections are welcome.
 
-## Next tasks (milestone 9, then 10)
+## Next tasks
 
 1. Try a compute-shader BGRA→NV12 conversion against the video processor (24 MB, ~18% of the video engine); GPU engine usage while recording a GPU-heavy game.
 2. Software rendering on a 4K monitor (library scroll, player); there is none on the test machine.
 3. Compatibility runs that need other hardware: NVIDIA and AMD encoders, Windows 10, 1440p/4K and 120+ fps, games with anti-cheat or exclusive fullscreen.
 4. Google Drive against Google with a real OAuth client; S3/R2/B2 with real buckets.
-5. Milestone 10: installer with a Start-menu shortcut and AppUserModelID (named notifications), release builds.
+5. Publish: create the GitHub repository, add the `CLIPZERO_UPDATE_KEY` secret, serve `update.json` from clipzero.app, push the first tag (docs/RELEASING.md).
+6. Code signing before a public release (SignPath for open source, or Azure Trusted Signing).

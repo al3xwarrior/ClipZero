@@ -1,0 +1,54 @@
+# Pushing a tag like v0.2.0 builds the installer, portable zip and signed update.json
+# and publishes them as a GitHub release. See docs/RELEASING.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$version" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match Cargo.toml version $version" }
+
+      - name: Install Rust and Inno Setup
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          choco install innosetup --no-progress -y
+
+      - name: Build
+        shell: pwsh
+        env:
+          CLIPZERO_UPDATE_KEY: ${{ secrets.CLIPZERO_UPDATE_KEY }}
+          # Optional: a Google OAuth client built into the release (see README).
+          CLIPZERO_GOOGLE_CLIENT_ID: ${{ secrets.CLIPZERO_GOOGLE_CLIENT_ID }}
+          CLIPZERO_GOOGLE_CLIENT_SECRET: ${{ secrets.CLIPZERO_GOOGLE_CLIENT_SECRET }}
+        run: |
+          if (-not $env:CLIPZERO_UPDATE_KEY) { throw 'The CLIPZERO_UPDATE_KEY secret is missing.' }
+          $notes = "release-notes/${{ github.ref_name }}.md"
+          ./scripts/release.ps1 -Notes $notes
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $notes = "release-notes/$tag.md"
+          $flags = @()
+          # 0.9.0-beta.1 style tags are pre-releases: not "latest", so the updater ignores them.
+          if ($tag -match '-') { $flags += '--prerelease' }
+          if (Test-Path $notes) { $flags += @('--notes-file', $notes) } else { $flags += '--generate-notes' }
+          gh release create $tag (Get-ChildItem dist -File).FullName --title "ClipZero $($tag.TrimStart('v'))" @flags
