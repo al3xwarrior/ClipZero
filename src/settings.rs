@@ -1,0 +1,166 @@
+//! User settings, stored as JSON in `%APPDATA%\ClipZero\settings.json`.
+//!
+//! Unknown or missing fields fall back to defaults, so old files keep working.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use windows::Win32::{
+    System::Com::CoTaskMemFree,
+    UI::Shell::{FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
+};
+
+use crate::games::Game;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureMode {
+    /// Capture only the game window (other windows never end up in clips).
+    #[default]
+    Window,
+    /// Capture the whole monitor the game is on.
+    Monitor,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Length of the replay buffer, i.e. how much a saved clip contains.
+    pub replay_seconds: u32,
+    pub fps: u32,
+    pub bitrate_mbps: u32,
+    /// Output height (e.g. 1080). null = the monitor's native resolution.
+    pub height: Option<u32>,
+    /// "auto" or part of the hardware encoder's name, e.g. "NVIDIA", "AMD", "Quick Sync".
+    pub encoder: String,
+    pub capture: CaptureMode,
+    pub system_audio: bool,
+    pub microphone: bool,
+    /// Audio endpoint ids; null follows the Windows default device.
+    pub system_audio_device: Option<String>,
+    pub microphone_device: Option<String>,
+    /// Global hotkey that saves a clip, e.g. "F8", "Alt+F10", "Ctrl+Shift+S".
+    pub hotkey: String,
+    pub clips_dir: PathBuf,
+    pub launch_on_startup: bool,
+    pub notifications: bool,
+    pub detect_games: bool,
+    /// Games to record in addition to the built-in list.
+    pub custom_games: Vec<Game>,
+    /// Executable names (e.g. "javaw.exe") never to record.
+    pub excluded_games: Vec<String>,
+    /// The "still running in the tray" hint was shown after the window was first closed.
+    pub close_hint_shown: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            replay_seconds: 30,
+            fps: 60,
+            bitrate_mbps: 20,
+            height: None,
+            encoder: "auto".into(),
+            capture: CaptureMode::Window,
+            system_audio: true,
+            microphone: false,
+            system_audio_device: None,
+            microphone_device: None,
+            hotkey: "F8".into(),
+            clips_dir: videos_dir().join("ClipZero"),
+            launch_on_startup: false,
+            notifications: true,
+            detect_games: true,
+            custom_games: Vec::new(),
+            excluded_games: Vec::new(),
+            close_hint_shown: false,
+        }
+    }
+}
+
+fn videos_dir() -> PathBuf {
+    unsafe {
+        if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as _));
+            if !s.is_empty() {
+                return s.into();
+            }
+        }
+    }
+    PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Videos")
+}
+
+/// `%APPDATA%\ClipZero`
+pub fn app_dir() -> PathBuf {
+    PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("ClipZero")
+}
+
+impl Settings {
+    pub fn path() -> PathBuf {
+        app_dir().join("settings.json")
+    }
+
+    /// Loads settings, creating the file with defaults if it does not exist.
+    /// A file that fails to parse is left untouched (the error is returned with defaults).
+    pub fn load() -> (Self, Option<String>) {
+        Self::load_from(&Self::path())
+    }
+
+    pub fn load_from(path: &Path) -> (Self, Option<String>) {
+        match std::fs::read_to_string(path) {
+            // Some editors (and Windows PowerShell) write a UTF-8 BOM, which JSON parsers reject.
+            Ok(text) => match serde_json::from_str::<Settings>(text.trim_start_matches('\u{feff}')) {
+                Ok(s) => (s.sanitized(), None),
+                Err(e) => (Self::default(), Some(format!("{} is invalid ({e}); using defaults", path.display()))),
+            },
+            Err(_) => {
+                let s = Self::default();
+                let err = s.save_to(path).err().map(|e| format!("could not write {}: {e}", path.display()));
+                (s, err)
+            }
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_to(&Self::path())
+    }
+
+    fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, serde_json::to_string_pretty(self).map_err(std::io::Error::other)?)
+    }
+
+    /// Clamps values to ranges the pipeline supports.
+    fn sanitized(mut self) -> Self {
+        self.replay_seconds = self.replay_seconds.clamp(5, 600);
+        self.fps = self.fps.clamp(10, 240);
+        self.bitrate_mbps = self.bitrate_mbps.clamp(1, 150);
+        self.height = self.height.map(|h| h.clamp(240, 4320));
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_file_fills_defaults_and_clamps() {
+        let path = std::env::temp_dir().join("clipzero_settings_test.json");
+        std::fs::write(&path, "\u{feff}{ \"fps\": 1000, \"hotkey\": \"Alt+F10\", \"custom_games\": [{\"name\": \"My Game\", \"exe\": \"mygame.exe\"}] }").unwrap();
+        let (s, err) = Settings::load_from(&path);
+        assert!(err.is_none());
+        assert_eq!((s.fps, s.hotkey.as_str(), s.replay_seconds), (240, "Alt+F10", 30));
+        assert_eq!(s.custom_games[0].exe, "mygame.exe");
+
+        std::fs::write(&path, "{ not json").unwrap();
+        let (s, err) = Settings::load_from(&path);
+        assert!(err.is_some());
+        assert_eq!(s, Settings::default());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json", "a broken file must not be overwritten");
+        std::fs::remove_file(path).ok();
+    }
+}

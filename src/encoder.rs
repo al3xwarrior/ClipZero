@@ -6,7 +6,7 @@
 //! D3D11 video processor and handed to the encoder as a GPU surface; frames are
 //! never copied to system memory. Only the compressed bitstream reaches the CPU.
 
-use std::{mem::ManuallyDrop, ptr::null_mut, time::Duration, time::Instant};
+use std::{mem::ManuallyDrop, ptr::null_mut};
 
 use windows::{
     Win32::{
@@ -24,14 +24,19 @@ use windows::{
     core::{Interface, PWSTR, Result},
 };
 
-use crate::{capture::Gpu, mux::Packet};
+use crate::{
+    capture::{Gpu, Latest},
+    mux::Packet,
+};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct EncoderConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
     pub bitrate: u32,
+    /// "auto", or a case-insensitive part of the encoder's name (e.g. "NVIDIA", "Quick Sync").
+    pub preferred: String,
 }
 
 /// Number of NV12 input surfaces cycled through.
@@ -42,23 +47,28 @@ pub struct HwEncoder {
     pub name: String,
     /// Annex-B SPS/PPS from the output media type, if the encoder publishes it.
     pub sequence_header: Option<Vec<u8>>,
+    cfg: EncoderConfig,
     transform: IMFTransform,
     events: IMFMediaEventGenerator,
     _manager: IMFDXGIDeviceManager,
+    video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
+    enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
-    input_view: ID3D11VideoProcessorInputView,
+    /// Input view for the current source texture and the generation it belongs to.
+    input: Option<(u64, ID3D11VideoProcessorInputView)>,
     slots: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     next_slot: usize,
     pending_input: u32,
     provides_samples: bool,
     output_size: u32,
-    drained: bool,
+    codec: Option<ICodecAPI>,
+    /// Frames output since the last keyframe; used to force keyframes if the encoder ignores the GOP size.
+    since_key: u32,
 }
 
 impl HwEncoder {
-    /// `source` is the BGRA texture (src_w x src_h) sampled on every `encode` call.
-    pub fn new(gpu: &Gpu, source: &ID3D11Texture2D, src_w: u32, src_h: u32, cfg: EncoderConfig) -> Result<Self> {
+    pub fn new(gpu: &Gpu, cfg: EncoderConfig) -> Result<Self> {
         unsafe {
             let mut token = 0;
             let mut manager = None;
@@ -67,25 +77,29 @@ impl HwEncoder {
             manager.ResetDevice(&gpu.device, token)?;
 
             let luid = gpu.device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?.AdapterLuid;
-            let (name, transform) = open_encoder(luid, &manager, cfg)?;
+            let (name, transform) = open_encoder(luid, &manager, &cfg)?;
             let events: IMFMediaEventGenerator = transform.cast()?;
-            let (video_context, processor, input_view, slots) = create_processor(gpu, source, src_w, src_h, cfg)?;
+            let (video_device, video_context, enumerator, processor, slots) = create_processor(gpu, &cfg)?;
 
             let mut enc = Self {
                 name,
                 sequence_header: None,
+                cfg,
+                codec: transform.cast().ok(),
+                since_key: 0,
                 transform,
                 events,
                 _manager: manager,
+                video_device,
                 video_context,
+                enumerator,
                 processor,
-                input_view,
+                input: None,
                 slots,
                 next_slot: 0,
                 pending_input: 0,
                 provides_samples: false,
                 output_size: 0,
-                drained: false,
             };
             enc.read_stream_info()?;
             enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
@@ -111,24 +125,33 @@ impl HwEncoder {
             match MF_EVENT_TYPE(unsafe { event.GetType()? } as i32) {
                 METransformNeedInput => self.pending_input += 1,
                 METransformHaveOutput => self.process_output(out)?,
-                METransformDrainComplete => self.drained = true,
                 _ => {}
             }
         }
     }
 
-    /// Converts the current source texture and submits it. Returns false (frame
-    /// dropped) when the encoder is not ready for more input.
-    pub fn encode(&mut self, pts: i64, duration: i64) -> Result<bool> {
+    /// Converts `source` and submits it. Returns false (frame dropped) when the
+    /// encoder is not ready for more input.
+    pub fn encode(&mut self, source: &Latest, pts: i64, duration: i64) -> Result<bool> {
         if self.pending_input == 0 {
             return Ok(false);
         }
-        let (texture, view) = &self.slots[self.next_slot];
-        self.next_slot = (self.next_slot + 1) % SLOTS;
         unsafe {
+            if self.input.as_ref().is_none_or(|(g, _)| *g != source.generation) {
+                self.bind_source(source)?;
+            }
+            // The replay buffer can only evict at keyframes; don't rely on the encoder honouring the GOP size.
+            if self.since_key > 2 * self.cfg.fps
+                && let Some(codec) = &self.codec
+            {
+                let _ = set_u32(codec, &CODECAPI_AVEncVideoForceKeyFrame, 1);
+                self.since_key = 0;
+            }
+            let (texture, view) = &self.slots[self.next_slot];
+            self.next_slot = (self.next_slot + 1) % SLOTS;
             let stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
-                pInputSurface: ManuallyDrop::new(Some(self.input_view.clone())),
+                pInputSurface: ManuallyDrop::new(self.input.as_ref().map(|(_, v)| v.clone())),
                 ..Default::default()
             };
             let streams = [stream];
@@ -151,16 +174,26 @@ impl HwEncoder {
         Ok(true)
     }
 
-    /// Flushes all buffered frames out of the encoder.
-    pub fn finish(&mut self, out: &mut Vec<Packet>) -> Result<()> {
+    /// Points the video processor at a (new) source texture and letterboxes it
+    /// into the fixed output size, preserving aspect ratio.
+    unsafe fn bind_source(&mut self, source: &Latest) -> Result<()> {
         unsafe {
-            self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
-            self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
-        }
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !self.drained && Instant::now() < deadline {
-            self.poll(out)?;
-            std::thread::sleep(Duration::from_millis(2));
+            let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+            };
+            let mut view = None;
+            self.video_device.CreateVideoProcessorInputView(&source.texture, &self.enumerator, &desc, Some(&mut view))?;
+            self.input = Some((source.generation, view.unwrap()));
+
+            let (sw, sh, ow, oh) = (source.width as f64, source.height as f64, self.cfg.width as f64, self.cfg.height as f64);
+            let scale = (ow / sw).min(oh / sh);
+            let (dw, dh) = ((sw * scale) as i32, (sh * scale) as i32);
+            let (x, y) = ((self.cfg.width as i32 - dw) / 2, (self.cfg.height as i32 - dh) / 2);
+            let src = RECT { left: 0, top: 0, right: source.width as i32, bottom: source.height as i32 };
+            self.video_context.VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src));
+            self.video_context.VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&RECT { left: x, top: y, right: x + dw, bottom: y + dh }));
         }
         Ok(())
     }
@@ -182,12 +215,7 @@ impl HwEncoder {
                 s.AddBuffer(&MFCreateMemoryBuffer(self.output_size)?)?;
                 Some(s)
             };
-            let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: ManuallyDrop::new(sample),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            }];
+            let mut buffers = [MFT_OUTPUT_DATA_BUFFER { dwStreamID: 0, pSample: ManuallyDrop::new(sample), dwStatus: 0, pEvents: ManuallyDrop::new(None) }];
             let mut status = 0;
             let result = self.transform.ProcessOutput(0, &mut buffers, &mut status);
             let sample = ManuallyDrop::take(&mut buffers[0].pSample);
@@ -202,19 +230,14 @@ impl HwEncoder {
                 r => r?,
             }
             let Some(sample) = sample else { return Ok(()) };
-            let buffer = sample.ConvertToContiguousBuffer()?;
-            let mut ptr = null_mut();
-            let mut len = 0;
-            buffer.Lock(&mut ptr, None, Some(&mut len))?;
-            let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
-            buffer.Unlock()?;
-
+            let data = sample_bytes(&sample)?;
             if self.sequence_header.is_none() {
                 self.sequence_header = self.transform.GetOutputCurrentType(0).ok().and_then(|t| blob(&t, &MF_MT_MPEG_SEQUENCE_HEADER));
             }
             // IDR NAL presence is authoritative for H.264, regardless of MFT sample attributes.
             let keyframe = crate::mux::nal_units(&data).any(|n| n.first().map(|b| b & 0x1f) == Some(5));
-            out.push(Packet { pts: sample.GetSampleTime()?, keyframe, data });
+            self.since_key = if keyframe { 0 } else { self.since_key + 1 };
+            out.push(Packet { pts: sample.GetSampleTime()?, keyframe, data: data.into() });
         }
         Ok(())
     }
@@ -231,6 +254,19 @@ impl Drop for HwEncoder {
     }
 }
 
+/// Copies an MF sample's payload into a byte vector.
+pub(crate) unsafe fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>> {
+    unsafe {
+        let buffer = sample.ConvertToContiguousBuffer()?;
+        let mut ptr = null_mut();
+        let mut len = 0;
+        buffer.Lock(&mut ptr, None, Some(&mut len))?;
+        let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+        buffer.Unlock()?;
+        Ok(data)
+    }
+}
+
 unsafe fn blob(attrs: &IMFAttributes, key: &windows::core::GUID) -> Option<Vec<u8>> {
     unsafe {
         let size = attrs.GetBlobSize(key).ok()?;
@@ -241,8 +277,8 @@ unsafe fn blob(attrs: &IMFAttributes, key: &windows::core::GUID) -> Option<Vec<u
 }
 
 /// Enumerates hardware H.264 encoders on our adapter and returns the first one
-/// that accepts the configuration.
-unsafe fn open_encoder(luid: LUID, manager: &IMFDXGIDeviceManager, cfg: EncoderConfig) -> Result<(String, IMFTransform)> {
+/// that accepts the configuration, trying the preferred one first.
+unsafe fn open_encoder(luid: LUID, manager: &IMFDXGIDeviceManager, cfg: &EncoderConfig) -> Result<(String, IMFTransform)> {
     unsafe {
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 1)?;
@@ -263,23 +299,42 @@ unsafe fn open_encoder(luid: LUID, manager: &IMFDXGIDeviceManager, cfg: EncoderC
             &mut list,
             &mut count,
         )?;
-        let activates: Vec<IMFActivate> = (0..count as usize).filter_map(|i| (*list.add(i)).take()).collect();
+        let mut candidates: Vec<(String, IMFActivate)> =
+            (0..count as usize).filter_map(|i| (*list.add(i)).take()).map(|a| (friendly_name(&a), a)).collect();
         CoTaskMemFree(Some(list as _));
+        let want = cfg.preferred.to_lowercase();
+        if want != "auto" {
+            candidates.sort_by_key(|(name, _)| !name.to_lowercase().contains(&want));
+        }
 
         let mut last_err = windows::core::Error::new(MF_E_TOPO_CODEC_NOT_FOUND, "no hardware H.264 encoder found for this GPU");
-        for activate in activates {
-            let name = friendly_name(&activate);
-            let result = activate.ActivateObject::<IMFTransform>().and_then(|t| configure(&t, manager, cfg).map(|_| t));
-            match result {
+        for (name, activate) in candidates {
+            match activate.ActivateObject::<IMFTransform>().and_then(|t| configure(&t, manager, cfg).map(|_| t)) {
                 Ok(t) => return Ok((name, t)),
                 Err(e) => {
-                    eprintln!("encoder '{name}' rejected config: {e}");
                     let _ = activate.ShutdownObject();
-                    last_err = e;
+                    last_err = windows::core::Error::new(e.code(), format!("encoder '{name}' rejected the configuration: {}", e.message()));
                 }
             }
         }
         Err(last_err)
+    }
+}
+
+/// Names of the installed hardware H.264 encoders, on any GPU (for the settings screen).
+pub fn list_encoders() -> Vec<String> {
+    unsafe {
+        let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+        let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+        let mut list: *mut Option<IMFActivate> = null_mut();
+        let mut count = 0;
+        if MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, Some(&input), Some(&output), &mut list, &mut count).is_err() {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = (0..count as usize).filter_map(|i| (*list.add(i)).take()).map(|a| friendly_name(&a)).collect();
+        CoTaskMemFree(Some(list as _));
+        names.dedup();
+        names
     }
 }
 
@@ -296,7 +351,16 @@ unsafe fn friendly_name(activate: &IMFActivate) -> String {
     }
 }
 
-unsafe fn configure(t: &IMFTransform, manager: &IMFDXGIDeviceManager, cfg: EncoderConfig) -> Result<()> {
+unsafe fn set_u32(codec: &ICodecAPI, key: &windows::core::GUID, v: u32) -> Result<()> {
+    unsafe {
+        let mut var = VARIANT::default();
+        (*var.Anonymous.Anonymous).vt = VT_UI4;
+        (*var.Anonymous.Anonymous).Anonymous.ulVal = v;
+        codec.SetValue(key, &var)
+    }
+}
+
+unsafe fn configure(t: &IMFTransform, manager: &IMFDXGIDeviceManager, cfg: &EncoderConfig) -> Result<()> {
     unsafe {
         // Hardware encoders are async MFTs and must be explicitly unlocked.
         t.GetAttributes()?.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
@@ -305,12 +369,7 @@ unsafe fn configure(t: &IMFTransform, manager: &IMFDXGIDeviceManager, cfg: Encod
         if let Ok(codec) = t.cast::<ICodecAPI>() {
             // Optional knobs: an encoder that rejects one still produces valid H.264.
             let set = |key: &windows::core::GUID, v: u32| {
-                let mut var = VARIANT::default();
-                (*var.Anonymous.Anonymous).vt = VT_UI4;
-                (*var.Anonymous.Anonymous).Anonymous.ulVal = v;
-                if let Err(e) = codec.SetValue(key, &var) {
-                    eprintln!("encoder ignored a setting: {e}");
-                }
+                let _ = set_u32(&codec, key, v);
             };
             set(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32);
             set(&CODECAPI_AVEncCommonMeanBitRate, cfg.bitrate);
@@ -345,19 +404,26 @@ unsafe fn configure(t: &IMFTransform, manager: &IMFDXGIDeviceManager, cfg: Encod
     }
 }
 
-type Processor = (ID3D11VideoContext, ID3D11VideoProcessor, ID3D11VideoProcessorInputView, Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>);
+type Processor = (
+    ID3D11VideoDevice,
+    ID3D11VideoContext,
+    ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessor,
+    Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+);
 
 /// Sets up the GPU BGRA -> NV12 (BT.709 limited range) conversion and scaling.
-unsafe fn create_processor(gpu: &Gpu, source: &ID3D11Texture2D, src_w: u32, src_h: u32, cfg: EncoderConfig) -> Result<Processor> {
+unsafe fn create_processor(gpu: &Gpu, cfg: &EncoderConfig) -> Result<Processor> {
     unsafe {
         let video_device: ID3D11VideoDevice = gpu.device.cast()?;
         let video_context: ID3D11VideoContext = gpu.context.cast()?;
         let rate = DXGI_RATIONAL { Numerator: cfg.fps, Denominator: 1 };
+        // Input size is a hint; sources of any size are bound later via bind_source.
         let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: rate,
-            InputWidth: src_w,
-            InputHeight: src_h,
+            InputWidth: cfg.width,
+            InputHeight: cfg.height,
             OutputFrameRate: rate,
             OutputWidth: cfg.width,
             OutputHeight: cfg.height,
@@ -365,14 +431,6 @@ unsafe fn create_processor(gpu: &Gpu, source: &ID3D11Texture2D, src_w: u32, src_
         };
         let enumerator = video_device.CreateVideoProcessorEnumerator(&content)?;
         let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
-
-        let mut input_view = None;
-        let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
-        };
-        video_device.CreateVideoProcessorInputView(source, &enumerator, &in_desc, Some(&mut input_view))?;
 
         let tex_desc = D3D11_TEXTURE2D_DESC {
             Width: cfg.width,
@@ -405,14 +463,6 @@ unsafe fn create_processor(gpu: &Gpu, source: &ID3D11Texture2D, src_w: u32, src_
         video_context.VideoProcessorSetOutputColorSpace(&processor, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) });
         video_context.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-
-        // Letterbox when the output aspect ratio differs from the source.
-        let scale = (cfg.width as f64 / src_w as f64).min(cfg.height as f64 / src_h as f64);
-        let (dw, dh) = ((src_w as f64 * scale) as i32, (src_h as f64 * scale) as i32);
-        let (x, y) = ((cfg.width as i32 - dw) / 2, (cfg.height as i32 - dh) / 2);
-        video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&RECT { left: 0, top: 0, right: src_w as i32, bottom: src_h as i32 }));
-        video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&RECT { left: x, top: y, right: x + dw, bottom: y + dh }));
-
-        Ok((video_context, processor, input_view.unwrap(), slots))
+        Ok((video_device, video_context, enumerator, processor, slots))
     }
 }

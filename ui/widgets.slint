@@ -1,0 +1,306 @@
+// Shared look and small controls, styled after docs/ui-concept.webp.
+
+export global Theme {
+    out property <color> bg: #101010;
+    out property <color> sidebar: #151515;
+    out property <color> card: #1a1a1a;
+    out property <color> card-hover: #212121;
+    out property <color> border: #272727;
+    out property <color> field: #232323;
+    out property <color> field-hover: #2b2b2b;
+    out property <color> accent: #fbb80b;
+    out property <color> accent-hover: #ffc83a;
+    out property <color> accent-dim: #3b2e0b;
+    out property <color> on-accent: #141414;
+    out property <color> text: #f2f2f2;
+    out property <color> muted: #a0a0a0;
+    out property <color> faint: #6e6e6e;
+    out property <color> danger: #f05252;
+    out property <color> ok: #2ecc71;
+    out property <length> radius: 10px;
+}
+
+// 24x24 stroke icons (drawn for ClipZero).
+export global Icons {
+    out property <string> home: "M3 10.5 12 3l9 7.5V21h-6v-6H9v6H3z";
+    out property <string> film: "M3 5h18v14H3z M7 5v14 M17 5v14 M3 9.5h4 M3 14.5h4 M17 9.5h4 M17 14.5h4";
+    out property <string> gamepad: "M7 8h10a5 5 0 0 1 5 5v1a3.5 3.5 0 0 1-6.4 2L14.5 14h-5l-1.1 2A3.5 3.5 0 0 1 2 14v-1a5 5 0 0 1 5-5z M7.5 10.5v4 M5.5 12.5h4 M15.5 11.5h1 M17.5 13.5h1";
+    out property <string> sliders: "M3 6h11 M18 6h3 M3 12h3 M10 12h11 M3 18h13 M20 18h1 M14 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M6 12a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M16 18a2 2 0 1 0 4 0a2 2 0 1 0-4 0";
+    out property <string> database: "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3z M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6 M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3";
+    out property <string> search: "M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13 M15.5 15.5 21 21";
+    out property <string> play: "M8 5.5v13l10.5-6.5z";
+    out property <string> more: "M12 4.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3z M12 10.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3z M12 16.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3z";
+    out property <string> folder: "M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2h8.5A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z";
+    out property <string> clock: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18 M12 7v5l3.5 2";
+    out property <string> bolt: "M13 2 4 14h7l-1 8 9-12h-7z";
+    out property <string> cloud: "M7 18.5a4.5 4.5 0 0 1-.6-9A6 6 0 0 1 18 9a4.5 4.5 0 0 1-.5 9.5z";
+    out property <string> plus: "M12 5v14 M5 12h14";
+    out property <string> trash: "M4 7h16 M9.5 7V4h5v3 M6 7l1 13h10l1-13 M10 11v5 M14 11v5";
+    out property <string> pencil: "M4 20h4L19 9l-4-4L4 16z M13.5 6.5l4 4";
+    out property <string> close: "M6 6l12 12 M18 6 6 18";
+    out property <string> chevron: "M6 9l6 6 6-6";
+    out property <string> mic: "M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0z M5 11a7 7 0 0 0 14 0 M12 18v3";
+    out property <string> speaker: "M4 9h4l5-4v14l-5-4H4z M16.5 8.5a5 5 0 0 1 0 7 M19 6a8.5 8.5 0 0 1 0 12";
+    out property <string> keyboard: "M3 6h18v12H3z M6.5 10h1 M10.5 10h1 M14.5 10h1 M17 10h.5 M7 14h10";
+    out property <string> video: "M3 7h12v10H3z M15 10.5 21 7v10l-6-3.5";
+    out property <string> info: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18 M12 11v6 M12 7.5v.5";
+    out property <string> open: "M14 4h6v6 M20 4l-9 9 M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5";
+    out property <string> layers: "M12 3 3 8l9 5 9-5z M3 13l9 5 9-5";
+}
+
+export component Icon inherits Path {
+    in property <string> d;
+    in property <color> color: Theme.text;
+    in property <bool> filled: false;
+    commands: d;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    width: 20px;
+    height: 20px;
+    stroke: filled ? transparent : color;
+    stroke-width: 1.8px;
+    fill: filled ? color : transparent;
+}
+
+export component Card inherits Rectangle {
+    background: Theme.card;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.border;
+}
+
+// Title row of a settings card.
+export component CardTitle inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> icon;
+    spacing: 10px;
+    Icon { d: icon; color: Theme.accent; }
+    Text { text: root.text; color: Theme.text; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+}
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    in property <string> badge;
+    callback clicked();
+    height: 36px;
+    horizontal-stretch: 0;
+    border-radius: 8px;
+    background: !enabled ? Theme.field : primary ? (touch.has-hover ? Theme.accent-hover : Theme.accent) : (touch.has-hover ? Theme.field-hover : Theme.field);
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent-hover;
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { clicked(); }
+    forward-focus: focus;
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: badge != "" ? 8px : 14px;
+        spacing: 8px;
+        alignment: center;
+        if icon != "": Icon { d: icon; y: (parent.height - self.height) / 2; width: 18px; height: 18px; color: primary && enabled ? Theme.on-accent : Theme.text; }
+        Text { text: root.text; vertical-alignment: center; color: primary && enabled ? Theme.on-accent : Theme.text; font-weight: 600; font-size: 13px; }
+        if badge != "": Rectangle {
+            y: (parent.height - self.height) / 2;
+            height: 22px;
+            width: badge-text.preferred-width + 12px;
+            border-radius: 5px;
+            background: primary && enabled ? #00000022 : #ffffff14;
+            badge-text := Text { text: badge; color: primary && enabled ? Theme.on-accent : Theme.muted; font-size: 11px; font-weight: 700; }
+        }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> filled: false;
+    callback clicked();
+    width: 30px;
+    height: 30px;
+    border-radius: 6px;
+    background: touch.has-hover ? #ffffff14 : transparent;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { clicked(); }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    Icon { d: icon; filled: root.filled; width: 18px; height: 18px; color: Theme.muted; }
+}
+
+export component Switch inherits Rectangle {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    in property <string> label;
+    callback toggled(bool);
+    width: 42px;
+    height: 24px;
+    border-radius: 12px;
+    background: checked ? Theme.accent : #3a3a3a;
+    opacity: enabled ? 1 : 0.4;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent-hover;
+    accessible-role: checkbox;
+    accessible-label: label;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-action-default => { flip(); }
+    function flip() {
+        if (!enabled) { return; }
+        checked = !checked;
+        toggled(checked);
+    }
+    forward-focus: focus;
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == " ") { root.flip(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        y: 3px;
+        x: root.checked ? root.width - 21px : 3px;
+        background: root.checked ? #1c1c1c : #d6d6d6;
+        animate x { duration: 120ms; easing: ease-out; }
+    }
+    TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.flip(); } }
+}
+
+export component Dropdown inherits Rectangle {
+    in property <[string]> options;
+    in-out property <int> current-index;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback selected(int);
+    height: 34px;
+    width: 300px;
+    horizontal-stretch: 0;
+    border-radius: 7px;
+    background: touch.has-hover && enabled ? Theme.field-hover : Theme.field;
+    border-width: 1px;
+    border-color: focus.has-focus ? Theme.accent : Theme.border;
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: combobox;
+    accessible-label: label;
+    accessible-value: options[current-index];
+    accessible-expandable: true;
+    accessible-action-default => { popup.show(); }
+    accessible-action-expand => { popup.show(); }
+    function pick(i: int) {
+        current-index = i;
+        selected(i);
+    }
+    forward-focus: focus;
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == Key.UpArrow && root.current-index > 0) { root.pick(root.current-index - 1); return accept; }
+            if (e.text == Key.DownArrow && root.current-index < root.options.length - 1) { root.pick(root.current-index + 1); return accept; }
+            if (e.text == " " || e.text == "\n") { popup.show(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { focus.focus(); popup.show(); } }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text { text: root.options[root.current-index]; color: Theme.text; font-size: 13px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+        Icon { d: Icons.chevron; y: (parent.height - self.height) / 2; width: 16px; height: 16px; color: Theme.muted; }
+    }
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: root.width;
+        height: min(root.options.length * 32px + 8px, 290px);
+        Rectangle {
+            background: #202020;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000080;
+            Flickable {
+                content-height: root.options.length * 32px + 8px;
+                VerticalLayout {
+                    padding: 4px;
+                    for option[i] in root.options: Rectangle {
+                        height: 32px;
+                        border-radius: 5px;
+                        background: item-touch.has-hover ? #ffffff12 : i == root.current-index ? Theme.accent-dim : transparent;
+                        accessible-role: list-item;
+                        accessible-label: option;
+                        accessible-item-selected: i == root.current-index;
+                        accessible-action-default => { root.pick(i); popup.close(); }
+                        item-touch := TouchArea { mouse-cursor: pointer; clicked => { root.pick(i); popup.close(); } }
+                        Text { x: 10px; width: parent.width - 20px; text: option; color: Theme.text; font-size: 13px; vertical-alignment: center; overflow: elide; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component SearchBox inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    callback edited(string);
+    height: 38px;
+    border-radius: 8px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+        Icon { d: Icons.search; y: (parent.height - self.height) / 2; width: 17px; height: 17px; color: Theme.muted; }
+        Rectangle {
+            input := TextInput {
+                width: 100%;
+                height: 100%;
+                color: Theme.text;
+                font-size: 13px;
+                vertical-alignment: center;
+                single-line: true;
+                accessible-role: text-input;
+                accessible-label: root.placeholder;
+                edited => { root.edited(self.text); }
+            }
+            if input.text == "": Text { x: 0; text: root.placeholder; color: Theme.faint; font-size: 13px; vertical-alignment: center; }
+        }
+    }
+}
+
+// One labelled row of a settings card.
+export component SettingRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> hint;
+    min-height: 34px;
+    spacing: 16px;
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Text { text: root.label; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+        if hint != "": Text { text: root.hint; color: Theme.faint; font-size: 11.5px; wrap: word-wrap; }
+    }
+    @children
+}

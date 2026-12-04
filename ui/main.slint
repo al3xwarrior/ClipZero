@@ -1,0 +1,742 @@
+import { Theme, Icons, Icon, Card, CardTitle, Button, IconButton, Switch, Dropdown, SearchBox, SettingRow } from "widgets.slint";
+import { ClipData, ClipRow, ClipActions, ClipGrid } from "clips.slint";
+import { ScrollView, ListView, LineEdit, AboutSlint } from "std-widgets.slint";
+
+export { ClipActions }
+
+export struct Stats {
+    clips: string,
+    storage: string,
+    duration: string,
+    quality: string,
+}
+
+export struct GameRow {
+    name: string,
+    exe: string,
+    custom: bool,
+    enabled: bool,
+}
+
+export struct GameUsage {
+    name: string,
+    detail: string,
+    fraction: float,
+}
+
+export struct UiSettings {
+    resolution: int,
+    fps: int,
+    length: int,
+    bitrate: int,
+    encoder: int,
+    capture: int,
+    system-audio: bool,
+    system-device: int,
+    microphone: bool,
+    microphone-device: int,
+    hotkey: string,
+    detect-games: bool,
+    startup: bool,
+    notifications: bool,
+    clips-dir: string,
+}
+
+component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <bool> selected;
+    callback clicked();
+    height: 40px;
+    border-radius: 8px;
+    background: selected ? Theme.accent-dim : touch.has-hover ? #ffffff0a : transparent;
+    accessible-role: tab;
+    accessible-label: text;
+    accessible-item-selected: selected;
+    accessible-action-default => { clicked(); }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 14px;
+        spacing: 12px;
+        Icon { d: root.icon; y: (parent.height - self.height) / 2; color: root.selected ? Theme.accent : Theme.muted; }
+        Text { text: root.text; color: root.selected ? Theme.text : Theme.muted; font-size: 14px; font-weight: root.selected ? 600 : 400; vertical-alignment: center; }
+    }
+}
+
+component PageHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> subtitle;
+    spacing: 12px;
+    VerticalLayout {
+        alignment: center;
+        spacing: 2px;
+        horizontal-stretch: 1;
+        Text { text: root.title; color: Theme.text; font-size: 26px; font-weight: 700; }
+        Text { text: root.subtitle; color: Theme.muted; font-size: 13px; }
+    }
+    @children
+}
+
+component StatCard inherits Card {
+    in property <string> icon;
+    in property <string> value;
+    in property <string> label;
+    height: 92px;
+    horizontal-stretch: 1;
+    min-width: 120px;
+    accessible-role: text;
+    accessible-label: label + ": " + value;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 4px;
+        HorizontalLayout { alignment: start; Icon { d: root.icon; color: Theme.accent; } }
+        Text { text: root.value; color: Theme.text; font-size: 19px; font-weight: 700; overflow: elide; }
+        Text { text: root.label; color: Theme.muted; font-size: 12px; }
+    }
+}
+
+// Recording state pill + Quick Clip button, shown on Home and Library.
+component RecordingControls inherits HorizontalLayout {
+    in property <bool> recording;
+    in property <string> game;
+    in property <string> time;
+    in property <string> hotkey;
+    callback quick-clip();
+    spacing: 12px;
+    alignment: end;
+    Rectangle {
+        height: 40px;
+        width: pill.preferred-width + 24px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 8px;
+        background: recording ? #3a1515 : Theme.card;
+        border-width: 1px;
+        border-color: recording ? #5a2020 : Theme.border;
+        pill := HorizontalLayout {
+            x: 12px;
+            spacing: 8px;
+            Rectangle { y: (parent.height - 8px) / 2; width: 8px; height: 8px; border-radius: 4px; background: recording ? #ff4d4d : Theme.faint; }
+            VerticalLayout {
+                alignment: center;
+                Text { text: recording ? "Recording · " + game : "Not recording"; color: recording ? #ff8080 : Theme.muted; font-size: 12px; font-weight: 600; }
+                if recording: Text { text: time; color: Theme.muted; font-size: 11px; }
+            }
+        }
+    }
+    Button {
+        y: (parent.height - self.height) / 2;
+        height: 40px;
+        primary: true;
+        enabled: recording;
+        icon: Icons.film;
+        text: "Quick Clip";
+        badge: hotkey;
+        clicked => { root.quick-clip(); }
+    }
+}
+
+component EmptyState inherits VerticalLayout {
+    in property <string> title;
+    in property <string> text;
+    alignment: center;
+    spacing: 6px;
+    padding: 40px;
+    Icon { d: Icons.film; width: 40px; height: 40px; color: Theme.faint; x: (parent.width - self.width) / 2; }
+    Text { text: root.title; color: Theme.text; font-size: 15px; font-weight: 600; horizontal-alignment: center; }
+    Text { text: root.text; color: Theme.muted; font-size: 13px; horizontal-alignment: center; wrap: word-wrap; }
+}
+
+component Bar inherits Rectangle {
+    in property <float> fraction;
+    height: 10px;
+    border-radius: 5px;
+    background: #2c2c2c;
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.fraction, 0, 1);
+        height: 100%;
+        border-radius: 5px;
+        background: Theme.accent;
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "ClipZero";
+    icon: @image-url("../assets/icon.png");
+    // Fits a 1080p screen at 150% scaling (1280x720 logical, minus the taskbar).
+    preferred-width: 1180px;
+    preferred-height: 640px;
+    min-width: 900px;
+    min-height: 540px;
+    background: Theme.bg;
+    default-font-family: "Segoe UI";
+
+    in-out property <int> page: 0;
+    in property <string> version;
+    // 0 idle, 1 recording, 2 paused, 3 problem
+    in property <int> status-kind;
+    in property <string> status-text;
+    in property <string> status-detail;
+    in property <bool> recording;
+    in property <string> recording-game;
+    in property <string> recording-time;
+    in property <Stats> stats;
+    in property <[ClipRow]> recent-rows;
+    in property <[ClipRow]> library-rows;
+    in property <int> clip-count;
+    in property <string> library-summary;
+    in-out property <string> search;
+    in property <[string]> game-filter-options: ["All games"];
+    in-out property <int> game-filter;
+    in-out property <int> date-filter;
+    in-out property <int> sort;
+    in property <[GameRow]> games;
+    in-out property <UiSettings> settings;
+    in property <[string]> resolution-options;
+    in property <[string]> fps-options;
+    in property <[string]> length-options;
+    in property <[string]> bitrate-options;
+    in property <[string]> encoder-options;
+    in property <[string]> capture-options: ["Game window only", "Entire monitor"];
+    in property <[string]> output-devices;
+    in property <[string]> input-devices;
+    in property <string> buffer-hint;
+    in property <string> clips-size;
+    in property <string> drive-text;
+    in property <float> drive-fraction;
+    in property <[GameUsage]> usage;
+    in property <string> toast;
+
+    callback quick-clip();
+    callback columns-changed(int);
+    callback filter-changed();
+    callback game-toggled(int, bool);
+    callback game-removed(int);
+    callback add-game();
+    callback settings-changed();
+    // Returns the hotkey for a key press, or "" if it cannot be a hotkey.
+    pure callback hotkey-for-key(string, bool, bool, bool, bool) -> string;
+    callback hotkey-capturing(bool);
+    callback change-folder();
+    callback open-folder();
+    callback open-logs();
+
+    property <string> rename-path;
+    property <string> rename-text;
+    property <bool> capturing-hotkey;
+
+    function start-rename(clip: ClipData) {
+        rename-path = clip.path;
+        rename-text = clip.title;
+        rename-popup.show();
+    }
+
+    HorizontalLayout {
+        // Sidebar
+        Rectangle {
+            width: 210px;
+            background: Theme.sidebar;
+            VerticalLayout {
+                padding: 14px;
+                padding-top: 24px;
+                spacing: 4px;
+                VerticalLayout {
+                    padding-bottom: 22px;
+                    spacing: 6px;
+                    alignment: center;
+                    Image { source: @image-url("../assets/logo.png"); height: 52px; image-fit: contain; }
+                    Text { text: "ClipZero"; color: Theme.text; font-size: 22px; font-weight: 800; horizontal-alignment: center; }
+                }
+                NavItem { text: "Home"; icon: Icons.home; selected: root.page == 0; clicked => { root.page = 0; } }
+                NavItem { text: "Library"; icon: Icons.film; selected: root.page == 1; clicked => { root.page = 1; } }
+                NavItem { text: "Games"; icon: Icons.gamepad; selected: root.page == 2; clicked => { root.page = 2; } }
+                NavItem { text: "Settings"; icon: Icons.sliders; selected: root.page == 3; clicked => { root.page = 3; } }
+                NavItem { text: "Storage"; icon: Icons.database; selected: root.page == 4; clicked => { root.page = 4; } }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    padding-left: 6px;
+                    Rectangle {
+                        y: 4px;
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: root.status-kind == 1 ? Theme.ok : root.status-kind == 2 ? Theme.accent : root.status-kind == 3 ? Theme.danger : Theme.faint;
+                    }
+                    VerticalLayout {
+                        Text { text: root.status-text; color: Theme.text; font-size: 12px; font-weight: 600; overflow: elide; }
+                        Text { text: root.status-detail; color: Theme.faint; font-size: 11px; overflow: elide; }
+                    }
+                }
+                HorizontalLayout { padding-left: 6px; Text { text: "v" + root.version; color: Theme.faint; font-size: 11px; } }
+            }
+        }
+
+        // Pages
+        Rectangle {
+            horizontal-stretch: 1;
+            if root.page == 0: VerticalLayout {
+                padding: 28px;
+                padding-bottom: 0;
+                spacing: 20px;
+                PageHeader {
+                    title: "Home";
+                    subtitle: "Your game clips, ready to share.";
+                    RecordingControls {
+                        recording: root.recording;
+                        game: root.recording-game;
+                        time: root.recording-time;
+                        hotkey: root.settings.hotkey;
+                        quick-clip => { root.quick-clip(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 14px;
+                    StatCard { icon: Icons.film; value: root.stats.clips; label: "Total clips"; }
+                    StatCard { icon: Icons.database; value: root.stats.storage; label: "Local storage"; }
+                    StatCard { icon: Icons.clock; value: root.stats.duration; label: "Total length"; }
+                    StatCard { icon: Icons.bolt; value: root.stats.quality; label: "Recording quality"; }
+                }
+                HorizontalLayout {
+                    Text { text: "Recent clips"; color: Theme.text; font-size: 17px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                    if root.clip-count > 0: Button { text: "View all"; clicked => { root.page = 1; } }
+                }
+                if root.clip-count == 0: EmptyState {
+                    vertical-stretch: 1;
+                    title: "No clips yet";
+                    text: "Start a game and press " + root.settings.hotkey + " to save the last moments. Clips appear here.";
+                }
+                if root.clip-count > 0: Flickable {
+                    vertical-stretch: 1;
+                    content-height: home-grid.preferred-height;
+                    home-grid := ClipGrid {
+                        width: parent.width;
+                        scrolls: false;
+                        rows: root.recent-rows;
+                        init => { root.columns-changed(self.columns); }
+                        changed columns => { root.columns-changed(self.columns); }
+                        request-rename(c) => { root.start-rename(c); }
+                    }
+                }
+            }
+
+            if root.page == 1: VerticalLayout {
+                padding: 28px;
+                padding-bottom: 0;
+                spacing: 18px;
+                PageHeader {
+                    title: "Library";
+                    subtitle: root.library-summary;
+                    RecordingControls {
+                        recording: root.recording;
+                        game: root.recording-game;
+                        time: root.recording-time;
+                        hotkey: root.settings.hotkey;
+                        quick-clip => { root.quick-clip(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    SearchBox {
+                        horizontal-stretch: 1;
+                        placeholder: "Search your clips…";
+                        text <=> root.search;
+                        edited => { root.filter-changed(); }
+                    }
+                    Dropdown {
+                        y: 2px;
+                        width: 190px;
+                        label: "Game";
+                        options: root.game-filter-options;
+                        current-index <=> root.game-filter;
+                        selected => { root.filter-changed(); }
+                    }
+                    Dropdown {
+                        y: 2px;
+                        width: 150px;
+                        label: "Date";
+                        options: ["Any time", "Today", "Last 7 days", "Last 30 days"];
+                        current-index <=> root.date-filter;
+                        selected => { root.filter-changed(); }
+                    }
+                    Dropdown {
+                        y: 2px;
+                        width: 150px;
+                        label: "Sort";
+                        options: ["Newest first", "Oldest first", "Largest first", "Longest first"];
+                        current-index <=> root.sort;
+                        selected => { root.filter-changed(); }
+                    }
+                }
+                if root.library-rows.length == 0: EmptyState {
+                    vertical-stretch: 1;
+                    title: root.clip-count == 0 ? "No clips yet" : "No matching clips";
+                    text: root.clip-count == 0 ? "Saved clips appear here." : "Try a different search or filter.";
+                }
+                if root.library-rows.length > 0: ClipGrid {
+                    vertical-stretch: 1;
+                    rows: root.library-rows;
+                    init => { root.columns-changed(self.columns); }
+                    changed columns => { root.columns-changed(self.columns); }
+                    request-rename(c) => { root.start-rename(c); }
+                }
+            }
+
+            if root.page == 2: VerticalLayout {
+                padding: 28px;
+                spacing: 18px;
+                PageHeader {
+                    title: "Games";
+                    subtitle: "ClipZero records these games automatically when they are in front.";
+                    Button {
+                        y: (parent.height - self.height) / 2;
+                        primary: true;
+                        icon: Icons.plus;
+                        text: "Add game…";
+                        clicked => { root.add-game(); }
+                    }
+                }
+                if !root.settings.detect-games: Card {
+                    height: 48px;
+                    background: Theme.accent-dim;
+                    Text { x: 16px; text: "Automatic game detection is off (Settings › Game Detection), so nothing is recorded."; color: Theme.text; font-size: 13px; vertical-alignment: center; }
+                }
+                Card {
+                    vertical-stretch: 1;
+                    ListView {
+                        for game[i] in root.games: Rectangle {
+                            height: 56px;
+                            HorizontalLayout {
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Text { text: game.name; color: game.enabled ? Theme.text : Theme.faint; font-size: 14px; font-weight: 600; }
+                                        if game.custom: Rectangle {
+                                            width: tag.preferred-width + 10px;
+                                            border-radius: 4px;
+                                            background: Theme.accent-dim;
+                                            tag := Text { text: "Added by you"; color: Theme.accent; font-size: 11px; }
+                                        }
+                                    }
+                                    Text { text: game.exe; color: Theme.faint; font-size: 12px; }
+                                }
+                                if game.custom: IconButton {
+                                    y: (parent.height - self.height) / 2;
+                                    icon: Icons.trash;
+                                    label: "Remove " + game.name;
+                                    clicked => { root.game-removed(i); }
+                                }
+                                Switch {
+                                    y: (parent.height - self.height) / 2;
+                                    label: "Record " + game.name;
+                                    checked: game.enabled;
+                                    toggled(on) => { root.game-toggled(i, on); }
+                                }
+                            }
+                            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; x: 18px; width: parent.width - 36px; }
+                        }
+                    }
+                }
+            }
+
+            if root.page == 3: ScrollView {
+                VerticalLayout {
+                    padding: 28px;
+                    spacing: 16px;
+                    PageHeader { title: "Settings"; subtitle: "Configure recording, performance, and app behavior."; }
+                    Card {
+                        VerticalLayout {
+                            padding: 18px;
+                            spacing: 10px;
+                            CardTitle { text: "Recording"; icon: Icons.video; }
+                            Text { text: "Changes apply when the next game starts recording."; color: Theme.faint; font-size: 12px; }
+                            SettingRow {
+                                label: "Resolution";
+                                Dropdown { label: "Resolution"; options: root.resolution-options; current-index: root.settings.resolution; selected(i) => { root.settings.resolution = i; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Frame rate";
+                                Dropdown { label: "Frame rate"; options: root.fps-options; current-index: root.settings.fps; selected(i) => { root.settings.fps = i; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Clip length";
+                                hint: root.buffer-hint;
+                                Dropdown { label: "Clip length"; options: root.length-options; current-index: root.settings.length; selected(i) => { root.settings.length = i; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Bitrate";
+                                hint: "Higher looks better and makes bigger files.";
+                                Dropdown { label: "Bitrate"; options: root.bitrate-options; current-index: root.settings.bitrate; selected(i) => { root.settings.bitrate = i; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Encoder";
+                                hint: "Hardware H.264 encoders found on this PC.";
+                                Dropdown { label: "Encoder"; options: root.encoder-options; current-index: root.settings.encoder; selected(i) => { root.settings.encoder = i; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Capture";
+                                hint: "Window capture keeps other windows out of your clips.";
+                                Dropdown { label: "Capture"; options: root.capture-options; current-index: root.settings.capture; selected(i) => { root.settings.capture = i; root.settings-changed(); } }
+                            }
+                        }
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding: 18px;
+                            spacing: 10px;
+                            CardTitle { text: "Audio"; icon: Icons.speaker; }
+                            SettingRow {
+                                label: "Record game audio";
+                                hint: "Everything playing on the output device, on its own track.";
+                                Switch { y: (parent.height - self.height) / 2; label: "Record game audio"; checked: root.settings.system-audio; toggled(on) => { root.settings.system-audio = on; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Output device";
+                                Dropdown { enabled: root.settings.system-audio; label: "Output device"; options: root.output-devices; current-index: root.settings.system-device; selected(i) => { root.settings.system-device = i; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Record microphone";
+                                hint: "On a separate track, so it can be muted later.";
+                                Switch { y: (parent.height - self.height) / 2; label: "Record microphone"; checked: root.settings.microphone; toggled(on) => { root.settings.microphone = on; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Microphone";
+                                Dropdown { enabled: root.settings.microphone; label: "Microphone"; options: root.input-devices; current-index: root.settings.microphone-device; selected(i) => { root.settings.microphone-device = i; root.settings-changed(); } }
+                            }
+                        }
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding: 18px;
+                            spacing: 10px;
+                            CardTitle { text: "Game Detection"; icon: Icons.gamepad; }
+                            SettingRow {
+                                label: "Automatically detect games";
+                                hint: "Records only while a known game is in front. No injection into games.";
+                                Switch { y: (parent.height - self.height) / 2; label: "Automatically detect games"; checked: root.settings.detect-games; toggled(on) => { root.settings.detect-games = on; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Game list";
+                                Button { text: "Manage games"; icon: Icons.gamepad; clicked => { root.page = 2; } }
+                            }
+                        }
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding: 18px;
+                            spacing: 10px;
+                            CardTitle { text: "Keybinds"; icon: Icons.keyboard; }
+                            SettingRow {
+                                label: "Quick Clip (save the last moments)";
+                                hint: root.capturing-hotkey ? "Press the new key combination, or Esc to cancel." : "Works everywhere, also inside games.";
+                                hotkey-box := Rectangle {
+                                    width: 160px;
+                                    height: 34px;
+                                    border-radius: 7px;
+                                    background: Theme.field;
+                                    border-width: 1px;
+                                    border-color: root.capturing-hotkey ? Theme.accent : Theme.border;
+                                    accessible-role: button;
+                                    accessible-label: "Quick Clip hotkey: " + root.settings.hotkey;
+                                    accessible-action-default => { capture.start(); }
+                                    capture := FocusScope {
+                                        function start() {
+                                            root.capturing-hotkey = true;
+                                            root.hotkey-capturing(true);
+                                            self.focus();
+                                        }
+                                        function stop() {
+                                            if (root.capturing-hotkey) {
+                                                root.capturing-hotkey = false;
+                                                root.hotkey-capturing(false);
+                                            }
+                                        }
+                                        focus-changed-event(reason) => {
+                                            if (!self.has-focus) { self.stop(); }
+                                        }
+                                        key-pressed(e) => {
+                                            if (!root.capturing-hotkey) {
+                                                if (e.text == " " || e.text == "\n") { self.start(); return accept; }
+                                                return reject;
+                                            }
+                                            if (e.text == Key.Escape) { self.stop(); return accept; }
+                                            let key = root.hotkey-for-key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
+                                            if (key != "") {
+                                                root.settings.hotkey = key;
+                                                self.stop();
+                                                root.settings-changed();
+                                            }
+                                            accept
+                                        }
+                                        TouchArea { mouse-cursor: pointer; clicked => { capture.start(); } }
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 10px;
+                                        Text { text: root.capturing-hotkey ? "Press keys…" : root.settings.hotkey; color: root.capturing-hotkey ? Theme.accent : Theme.text; font-size: 13px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                                        Icon { d: Icons.pencil; y: (parent.height - self.height) / 2; width: 16px; height: 16px; color: Theme.muted; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding: 18px;
+                            spacing: 10px;
+                            CardTitle { text: "App Behavior"; icon: Icons.layers; }
+                            SettingRow {
+                                label: "Launch on Windows startup";
+                                hint: "Starts in the tray, ready to record.";
+                                Switch { y: (parent.height - self.height) / 2; label: "Launch on Windows startup"; checked: root.settings.startup; toggled(on) => { root.settings.startup = on; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Notifications";
+                                hint: "Errors are always shown.";
+                                Switch { y: (parent.height - self.height) / 2; label: "Notifications"; checked: root.settings.notifications; toggled(on) => { root.settings.notifications = on; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Clips folder";
+                                hint: root.settings.clips-dir;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Button { text: "Open"; icon: Icons.folder; clicked => { root.open-folder(); } }
+                                    Button { text: "Change…"; clicked => { root.change-folder(); } }
+                                }
+                            }
+                        }
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding: 18px;
+                            spacing: 10px;
+                            CardTitle { text: "About"; icon: Icons.info; }
+                            Text { text: "ClipZero " + root.version + " · free and open source (MIT). No account, no telemetry: clips stay on this PC."; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+                            HorizontalLayout {
+                                alignment: start;
+                                Button { text: "Open log folder"; icon: Icons.open; clicked => { root.open-logs(); } }
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                AboutSlint { height: 120px; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.page == 4: VerticalLayout {
+                padding: 28px;
+                spacing: 16px;
+                PageHeader { title: "Storage"; subtitle: "Where your clips live and how much space they use."; }
+                Card {
+                    vertical-stretch: 0;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            CardTitle { text: "Local Storage"; icon: Icons.database; horizontal-stretch: 1; }
+                            Text { text: root.clips-size; color: Theme.text; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                        }
+                        Bar { fraction: root.drive-fraction; }
+                        Text { text: root.drive-text; color: Theme.muted; font-size: 12.5px; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Button { text: "Open clips folder"; icon: Icons.folder; clicked => { root.open-folder(); } }
+                            Button { text: "Change folder…"; clicked => { root.change-folder(); } }
+                        }
+                    }
+                }
+                Card {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        CardTitle { text: "Space by game"; icon: Icons.gamepad; }
+                        if root.usage.length == 0: Text { text: "No clips yet."; color: Theme.muted; font-size: 13px; }
+                        ListView {
+                            for u in root.usage: VerticalLayout {
+                                padding-top: 6px;
+                                padding-bottom: 8px;
+                                padding-right: 14px;
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    Text { text: u.name; color: Theme.text; font-size: 13px; horizontal-stretch: 1; overflow: elide; }
+                                    Text { text: u.detail; color: Theme.muted; font-size: 12px; }
+                                }
+                                Bar { height: 6px; fraction: u.fraction; }
+                            }
+                        }
+                    }
+                }
+                Card {
+                    height: 76px;
+                    HorizontalLayout {
+                        padding: 18px;
+                        spacing: 12px;
+                        Icon { d: Icons.cloud; y: (parent.height - self.height) / 2; color: Theme.faint; }
+                        VerticalLayout {
+                            alignment: center;
+                            Text { text: "Cloud uploads are not available yet"; color: Theme.text; font-size: 13px; font-weight: 600; }
+                            Text { text: "Cloudflare R2, Backblaze B2, S3-compatible storage and Google Drive are planned. Today nothing leaves this PC."; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Toast
+    if root.toast != "": Rectangle {
+        x: (root.width - self.width) / 2 + 105px;
+        y: root.height - 70px;
+        width: min(toast-text.preferred-width + 36px, root.width - 260px);
+        height: 44px;
+        border-radius: 8px;
+        background: #262626;
+        border-width: 1px;
+        border-color: #3a3a3a;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: #00000090;
+        toast-text := Text { text: root.toast; color: Theme.text; font-size: 13px; overflow: elide; width: parent.width - 36px; horizontal-alignment: center; }
+    }
+
+    rename-popup := PopupWindow {
+        x: (root.width - 420px) / 2;
+        y: (root.height - 170px) / 2;
+        width: 420px;
+        height: 170px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: #1e1e1e;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 20px;
+            drop-shadow-color: #000000a0;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+                Text { text: "Rename clip"; color: Theme.text; font-size: 16px; font-weight: 700; }
+                rename-edit := LineEdit {
+                    text: root.rename-text;
+                    init => { self.focus(); self.select-all(); }
+                    accepted(text) => { ClipActions.rename(root.rename-path, text); rename-popup.close(); }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    Button { text: "Cancel"; clicked => { rename-popup.close(); } }
+                    Button { text: "Rename"; primary: true; clicked => { ClipActions.rename(root.rename-path, rename-edit.text); rename-popup.close(); } }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,377 @@
+//! Audio capture (WASAPI) and AAC encoding (Media Foundation's AAC encoder).
+//!
+//! Each source runs on its own thread and produces a continuous 48 kHz stereo
+//! AAC stream on the session clock:
+//! - silence is generated whenever the device delivers nothing (loopback is
+//!   silent when nothing plays, a microphone may be unplugged), and
+//! - device timestamps (QPC) are compared with the produced sample count, so
+//!   clock drift and gaps are corrected to within `MAX_DRIFT`.
+//!
+//! Device loss and default-device changes restart capture on the new default
+//! device without interrupting the stream.
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use windows::{
+    Win32::{
+        Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+        Foundation::{HANDLE, WAIT_OBJECT_0},
+        Media::{Audio::*, MediaFoundation::*},
+        System::{
+            Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ},
+            Threading::{CreateEventW, WaitForSingleObject},
+        },
+    },
+    core::{GUID, Result},
+};
+
+use crate::{
+    encoder::sample_bytes,
+    mux::{AUDIO_BITRATE, AUDIO_RATE, Packet},
+    replay::Replay,
+    session::{EventSink, SessionEvent, now_100ns},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Source {
+    /// Everything played on the default output device (WASAPI loopback).
+    System,
+    Microphone,
+}
+
+const CHANNELS: usize = 2;
+/// Larger timestamp/sample-count disagreements are corrected (40 ms).
+const MAX_DRIFT: i64 = AUDIO_RATE as i64 * 40 / 1000;
+/// Silence is only generated for time at least this old, so it never races real data (150 ms).
+const SILENCE_LATENCY: i64 = AUDIO_RATE as i64 * 150 / 1000;
+
+/// Microsoft AAC encoder MFT (CLSID_AACMFTEncoder; not exported by the windows crate).
+const CLSID_AAC_ENCODER: GUID = GUID::from_u128(0x93af0c51_2275_45d2_a35b_f2ba21caed00);
+
+/// Active devices for a source as (endpoint id, friendly name).
+pub fn list_devices(source: Source) -> Vec<(String, String)> {
+    let list = || -> Result<Vec<(String, String)>> {
+        unsafe {
+            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let flow = if source == Source::System { eRender } else { eCapture };
+            let devices = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+            let mut out = Vec::new();
+            for i in 0..devices.GetCount()? {
+                let device = devices.Item(i)?;
+                let id = device.GetId()?;
+                let id_str = id.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(id.0 as _));
+                let name = device.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string();
+                out.push((id_str, name));
+            }
+            Ok(out)
+        }
+    };
+    list().unwrap_or_default()
+}
+
+/// `device`: endpoint id to record from, or None to follow the Windows default device.
+pub fn spawn(source: Source, device: Option<String>, track: usize, t0: i64, replay: Arc<Mutex<Replay>>, stop: Arc<AtomicBool>, events: EventSink) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name(format!("audio-{source:?}"))
+        .spawn(move || {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let warn = |msg: String| events(SessionEvent::Warning(format!("{source:?} audio: {msg}")));
+            let encoder = match AacEncoder::new() {
+                Ok(e) => e,
+                Err(e) => return warn(format!("AAC encoder unavailable, track disabled: {e}")),
+            };
+            let mut feeder = Feeder { encoder, next: 0, t0, out: Vec::new(), track, replay };
+            let mut last_error = String::new();
+            while !stop.load(Ordering::Relaxed) {
+                if let Err(e) = capture_device(source, device.as_deref(), &mut feeder, &stop) {
+                    let msg = e.message().to_string();
+                    if msg != last_error {
+                        warn(format!("{msg} (retrying; recording silence meanwhile)"));
+                        last_error = msg;
+                    }
+                }
+                // Keep the track continuous while no device is available.
+                let retry = Instant::now() + Duration::from_secs(2);
+                while !stop.load(Ordering::Relaxed) && Instant::now() < retry {
+                    std::thread::sleep(Duration::from_millis(100));
+                    feeder.catch_up();
+                }
+            }
+        })
+        .expect("spawn audio thread")
+}
+
+/// Captures from the chosen (or current default) device until an error, a default-device change, or stop.
+fn capture_device(source: Source, chosen: Option<&str>, feeder: &mut Feeder, stop: &AtomicBool) -> Result<()> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let flow = if source == Source::System { eRender } else { eCapture };
+        let default_id = || -> Result<String> {
+            let id = enumerator.GetDefaultAudioEndpoint(flow, eConsole)?.GetId()?;
+            let s = id.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(id.0 as _));
+            Ok(s)
+        };
+        // A chosen device that is unplugged fails here: the caller records silence and retries.
+        let (device, device_id) = match chosen {
+            Some(id) => (enumerator.GetDevice(&windows::core::HSTRING::from(id))?, id.to_string()),
+            None => (enumerator.GetDefaultAudioEndpoint(flow, eConsole)?, default_id()?),
+        };
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        // Ask Windows to convert whatever the device mix format is to 48 kHz 16-bit stereo.
+        let format = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_PCM as u16,
+            nChannels: CHANNELS as u16,
+            nSamplesPerSec: AUDIO_RATE,
+            nAvgBytesPerSec: AUDIO_RATE * 4,
+            nBlockAlign: 4,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        let mut flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        if source == Source::System {
+            flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+        }
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)?;
+        let event: HANDLE = CreateEventW(None, false, false, None)?;
+        let _event_guard = OwnedHandle(event);
+        client.SetEventHandle(event)?;
+        let capture: IAudioCaptureClient = client.GetService()?;
+        client.Start()?;
+        let _stop_guard = StopClient(&client);
+
+        let mut last_check = Instant::now();
+        let mut silence = Vec::new();
+        while !stop.load(Ordering::Relaxed) {
+            // Loopback signals nothing while silent, so wake up periodically to fill silence.
+            let _ = WaitForSingleObject(event, 50) == WAIT_OBJECT_0;
+            loop {
+                if capture.GetNextPacketSize()? == 0 {
+                    break;
+                }
+                let (mut data, mut frames, mut buf_flags, mut qpc) = (std::ptr::null_mut(), 0u32, 0u32, 0u64);
+                capture.GetBuffer(&mut data, &mut frames, &mut buf_flags, None, Some(&mut qpc))?;
+                let n = frames as usize * CHANNELS;
+                let pcm: &[i16] = if buf_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+                    silence.resize(n, 0);
+                    &silence
+                } else {
+                    std::slice::from_raw_parts(data as *const i16, n)
+                };
+                let at = (qpc as i64 - feeder.t0) * AUDIO_RATE as i64 / 10_000_000;
+                let result = feeder.feed(at, pcm);
+                capture.ReleaseBuffer(frames)?;
+                result?;
+            }
+            feeder.catch_up();
+            if last_check.elapsed() > Duration::from_secs(2) {
+                last_check = Instant::now();
+                // shortcut: default-device changes are detected by a 2 s check instead of IMMNotificationClient; switch if 2 s of audio from the old device ever matters.
+                if chosen.is_none() && default_id().ok().as_deref() != Some(device_id.as_str()) {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct OwnedHandle(HANDLE);
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+struct StopClient<'a>(&'a IAudioClient);
+impl Drop for StopClient<'_> {
+    fn drop(&mut self) {
+        let _ = unsafe { self.0.Stop() };
+    }
+}
+
+/// Aligns PCM whose first frame belongs at sample index `at` with a stream whose
+/// next sample is `next`. Returns (silence frames to insert first, frames to drop
+/// from the start of the PCM). Disagreements up to `MAX_DRIFT` are tolerated.
+fn align(next: i64, at: i64) -> (i64, usize) {
+    let diff = at - next;
+    if diff > MAX_DRIFT {
+        (diff, 0) // gap (device delivered nothing): fill with silence
+    } else if diff < -MAX_DRIFT {
+        (0, (-diff) as usize) // we are ahead of the device clock: drop the overlap
+    } else {
+        (0, 0)
+    }
+}
+
+/// Turns timestamped PCM into a gap-free AAC stream on the session clock.
+struct Feeder {
+    encoder: AacEncoder,
+    /// Session-relative sample index of the next sample to encode.
+    next: i64,
+    t0: i64,
+    out: Vec<Packet>,
+    track: usize,
+    replay: Arc<Mutex<Replay>>,
+}
+
+impl Feeder {
+    /// Feeds PCM whose first frame belongs at session sample index `at`.
+    fn feed(&mut self, at: i64, pcm: &[i16]) -> Result<()> {
+        let (silence, skip) = align(self.next, at);
+        self.silence(silence)?;
+        self.encode(&pcm[(skip * CHANNELS).min(pcm.len())..])
+    }
+
+    /// Generates silence up to shortly before "now" if no audio has arrived.
+    fn catch_up(&mut self) {
+        let now = (now_100ns() - self.t0) * AUDIO_RATE as i64 / 10_000_000;
+        let behind = now - SILENCE_LATENCY - self.next;
+        if behind > 0 {
+            let _ = self.silence(behind);
+        }
+    }
+
+    fn silence(&mut self, frames: i64) -> Result<()> {
+        let zeros = vec![0i16; AUDIO_RATE as usize / 10 * CHANNELS];
+        let mut left = frames as usize * CHANNELS;
+        while left > 0 {
+            let n = left.min(zeros.len());
+            self.encode(&zeros[..n])?;
+            left -= n;
+        }
+        Ok(())
+    }
+
+    fn encode(&mut self, pcm: &[i16]) -> Result<()> {
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        let pts = self.next * 10_000_000 / AUDIO_RATE as i64;
+        self.encoder.encode(pcm, pts, &mut self.out)?;
+        self.next += (pcm.len() / CHANNELS) as i64;
+        if !self.out.is_empty() {
+            let mut replay = self.replay.lock().unwrap();
+            for p in self.out.drain(..) {
+                replay.push_audio(self.track, p);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Synchronous AAC-LC encoder: 48 kHz 16-bit stereo PCM in, raw AAC frames out.
+pub struct AacEncoder {
+    transform: IMFTransform,
+    output_size: u32,
+}
+
+impl AacEncoder {
+    pub fn new() -> Result<Self> {
+        unsafe {
+            let transform: IMFTransform = CoCreateInstance(&CLSID_AAC_ENCODER, None, CLSCTX_INPROC_SERVER)?;
+            let audio_type = |subtype: &GUID| -> Result<IMFMediaType> {
+                let mt = MFCreateMediaType()?;
+                mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                mt.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+                mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_RATE)?;
+                mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, CHANNELS as u32)?;
+                Ok(mt)
+            };
+            let input = audio_type(&MFAudioFormat_PCM)?;
+            input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+            input.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_RATE * 4)?;
+            transform.SetInputType(0, &input, 0)?;
+            let output = audio_type(&MFAudioFormat_AAC)?;
+            output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_BITRATE / 8)?;
+            output.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?; // raw AAC frames, no ADTS headers
+            transform.SetOutputType(0, &output, 0)?;
+            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            let output_size = transform.GetOutputStreamInfo(0)?.cbSize.max(4096);
+            Ok(Self { transform, output_size })
+        }
+    }
+
+    /// Encodes interleaved stereo PCM starting at `pts` (100 ns); complete AAC frames go to `out`.
+    pub fn encode(&mut self, pcm: &[i16], pts: i64, out: &mut Vec<Packet>) -> Result<()> {
+        unsafe {
+            let bytes = pcm.len() * 2;
+            let buffer = MFCreateMemoryBuffer(bytes as u32)?;
+            let mut ptr = std::ptr::null_mut();
+            buffer.Lock(&mut ptr, None, None)?;
+            std::ptr::copy_nonoverlapping(pcm.as_ptr() as *const u8, ptr, bytes);
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(bytes as u32)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(pts)?;
+            sample.SetSampleDuration((pcm.len() / CHANNELS) as i64 * 10_000_000 / AUDIO_RATE as i64)?;
+            self.transform.ProcessInput(0, &sample, 0)?;
+
+            loop {
+                let s = MFCreateSample()?;
+                s.AddBuffer(&MFCreateMemoryBuffer(self.output_size)?)?;
+                let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: std::mem::ManuallyDrop::new(Some(s)),
+                    dwStatus: 0,
+                    pEvents: std::mem::ManuallyDrop::new(None),
+                }];
+                let mut status = 0;
+                let result = self.transform.ProcessOutput(0, &mut buffers, &mut status);
+                let s = std::mem::ManuallyDrop::take(&mut buffers[0].pSample);
+                std::mem::ManuallyDrop::drop(&mut buffers[0].pEvents);
+                match result {
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                    r => r?,
+                }
+                let s = s.unwrap();
+                let data = sample_bytes(&s)?;
+                if !data.is_empty() {
+                    out.push(Packet { pts: s.GetSampleTime()?, keyframe: true, data: data.into() });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_tolerates_jitter_and_corrects_gaps_and_drift() {
+        assert_eq!(align(48_000, 48_000), (0, 0));
+        assert_eq!(align(48_000, 48_000 + MAX_DRIFT), (0, 0), "at the tolerance limit nothing changes");
+        assert_eq!(align(48_000, 48_000 - MAX_DRIFT), (0, 0));
+        assert_eq!(align(48_000, 52_800), (4_800, 0), "100 ms gap is filled with silence");
+        assert_eq!(align(48_000, 43_200), (0, 4_800), "100 ms ahead drops the overlap");
+    }
+
+    #[test]
+    fn aac_encoder_produces_timed_frames() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+        }
+        let mut enc = AacEncoder::new().unwrap();
+        let mut out = Vec::new();
+        // One second in 10 ms chunks, as WASAPI delivers it.
+        for i in 0..100i64 {
+            enc.encode(&[0i16; 480 * CHANNELS], i * 100_000, &mut out).unwrap();
+        }
+        // 48000 / 1024 = 46.9 frames per second, minus encoder delay.
+        assert!((44..=47).contains(&out.len()), "{} frames", out.len());
+        assert!(out.windows(2).all(|w| w[1].pts > w[0].pts));
+        let step = out[1].pts - out[0].pts;
+        assert!((step - 213_333).abs() <= 1, "frame step {step}");
+    }
+}

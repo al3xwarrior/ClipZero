@@ -1,17 +1,38 @@
-//! Writes encoded H.264 packets into an MP4 file without re-encoding.
+//! Writes encoded packets (H.264 video + AAC audio tracks) into an MP4 without re-encoding.
 
-use std::{fs::File, io::BufWriter, path::Path};
+use std::{fs::File, io::BufWriter, path::Path, sync::Arc};
 
-use mp4::{AvcConfig, FourCC, MediaConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig, TrackType};
+use mp4::{
+    AacConfig, AudioObjectType, AvcConfig, ChannelConfig, FourCC, MediaConfig, Mp4Config, Mp4Sample, Mp4Writer, SampleFreqIndex,
+    TrackConfig, TrackType,
+};
 
-/// One encoded video frame (Annex-B H.264), as produced by the encoder.
+/// One encoded frame: an Annex-B H.264 access unit or one raw AAC frame.
 #[derive(Clone)]
 pub struct Packet {
-    /// Presentation time in 100 ns units (Media Foundation time).
+    /// Presentation time in 100 ns units, relative to the recording session start.
     pub pts: i64,
     pub keyframe: bool,
-    pub data: Vec<u8>,
+    /// Shared so snapshotting the replay buffer never copies bitstream data.
+    pub data: Arc<[u8]>,
 }
+
+/// Everything needed to write a clip.
+pub struct Clip {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// Annex-B SPS/PPS from the encoder, used if keyframes don't carry them in-band.
+    pub sequence_header: Option<Vec<u8>>,
+    pub video: Vec<Packet>,
+    /// One entry per audio track; each packet is a raw AAC-LC frame (48 kHz stereo, 1024 samples).
+    pub audio: Vec<Vec<Packet>>,
+}
+
+pub const AUDIO_RATE: u32 = 48_000;
+pub const AUDIO_BITRATE: u32 = 192_000;
+const AAC_FRAME: u32 = 1024;
+const VIDEO_TIMESCALE: u32 = 90_000;
 
 /// Iterates the NAL units of an Annex-B stream (without start codes).
 pub fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -69,71 +90,80 @@ pub fn find_sps_pps(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((sps?, pps?))
 }
 
-const TIMESCALE: u32 = 90_000;
-
-/// Writes `packets` to an MP4. The clip starts at the first keyframe.
-/// `sequence_header` is the encoder's Annex-B SPS/PPS, used when the
-/// keyframe does not carry them in-band.
-pub fn write_mp4(
-    path: &Path,
-    width: u32,
-    height: u32,
-    fps: u32,
-    sequence_header: Option<&[u8]>,
-    packets: &[Packet],
-) -> Result<usize, Box<dyn std::error::Error>> {
-    let first = packets.iter().position(|p| p.keyframe).ok_or("no keyframe in packets")?;
-    let packets = &packets[first..];
-    let (sps, pps) = find_sps_pps(&packets[0].data)
-        .or_else(|| sequence_header.and_then(find_sps_pps))
+/// Writes the clip to `path`, starting at its first video keyframe.
+/// Returns the clip duration in seconds.
+pub fn write_mp4(path: &Path, clip: &Clip) -> Result<f64, Box<dyn std::error::Error + Send + Sync>> {
+    let first = clip.video.iter().position(|p| p.keyframe).ok_or("no keyframe recorded yet")?;
+    let video = &clip.video[first..];
+    let (sps, pps) = find_sps_pps(&video[0].data)
+        .or_else(|| clip.sequence_header.as_deref().and_then(find_sps_pps))
         .ok_or("no SPS/PPS available")?;
 
     let config = Mp4Config {
         major_brand: str::parse("isom")?,
         minor_version: 512,
-        compatible_brands: ["isom", "iso2", "avc1", "mp41"]
-            .iter()
-            .map(|b| str::parse::<FourCC>(b))
-            .collect::<Result<_, _>>()?,
+        compatible_brands: ["isom", "iso2", "avc1", "mp41"].iter().map(|b| str::parse::<FourCC>(b)).collect::<Result<_, _>>()?,
         timescale: 1000,
     };
     let mut writer = Mp4Writer::write_start(BufWriter::new(File::create(path)?), &config)?;
     writer.add_track(&TrackConfig {
         track_type: TrackType::Video,
-        timescale: TIMESCALE,
+        timescale: VIDEO_TIMESCALE,
         language: "und".into(),
         media_conf: MediaConfig::AvcConfig(AvcConfig {
-            width: width as u16,
-            height: height as u16,
+            width: clip.width as u16,
+            height: clip.height as u16,
             seq_param_set: sps,
             pic_param_set: pps,
         }),
     })?;
+    for _ in &clip.audio {
+        writer.add_track(&TrackConfig {
+            track_type: TrackType::Audio,
+            timescale: AUDIO_RATE,
+            language: "und".into(),
+            media_conf: MediaConfig::AacConfig(AacConfig {
+                bitrate: AUDIO_BITRATE,
+                profile: AudioObjectType::AacLowComplexity,
+                freq_index: SampleFreqIndex::Freq48000,
+                chan_conf: ChannelConfig::Stereo,
+            }),
+        })?;
+    }
 
-    let base = packets[0].pts;
-    let to_ticks = |pts: i64| ((pts - base).max(0) as u64) * TIMESCALE as u64 / 10_000_000;
-    let nominal = TIMESCALE / fps.max(1);
-    for (i, p) in packets.iter().enumerate() {
-        let start = to_ticks(p.pts);
+    let base = video[0].pts;
+    let rel = |pts: i64, scale: u32| ((pts - base).max(0) as u64) * scale as u64 / 10_000_000;
+    // (time in 100 ns, track id, sample): sorted by time so tracks are interleaved on disk.
+    let mut samples: Vec<(i64, u32, Mp4Sample)> = Vec::with_capacity(video.len() + clip.audio.iter().map(Vec::len).sum::<usize>());
+    let nominal = VIDEO_TIMESCALE / clip.fps.max(1);
+    for (i, p) in video.iter().enumerate() {
+        let start = rel(p.pts, VIDEO_TIMESCALE);
         // Durations come from timestamp deltas so dropped frames keep real-time sync.
-        let duration = packets
+        let duration = video
             .get(i + 1)
-            .map(|n| to_ticks(n.pts).saturating_sub(start) as u32)
+            .map(|n| rel(n.pts, VIDEO_TIMESCALE).saturating_sub(start) as u32)
             .filter(|&d| d > 0)
             .unwrap_or(nominal);
-        writer.write_sample(
-            1,
-            &Mp4Sample {
-                start_time: start,
-                duration,
-                rendering_offset: 0,
-                is_sync: p.keyframe,
-                bytes: annexb_to_avcc(&p.data).into(),
-            },
-        )?;
+        let sample = Mp4Sample { start_time: start, duration, rendering_offset: 0, is_sync: p.keyframe, bytes: annexb_to_avcc(&p.data).into() };
+        samples.push((p.pts, 1, sample));
+    }
+    let end = video.last().map_or(base, |p| p.pts);
+    for (t, track) in clip.audio.iter().enumerate() {
+        let mut next = 0;
+        for p in track.iter().filter(|p| p.pts >= base && p.pts <= end) {
+            // AAC frames are contiguous; place each at its timestamp but never overlap the previous one.
+            let start = rel(p.pts, AUDIO_RATE).max(next);
+            next = start + AAC_FRAME as u64;
+            let sample = Mp4Sample { start_time: start, duration: AAC_FRAME, rendering_offset: 0, is_sync: true, bytes: p.data.to_vec().into() };
+            samples.push((p.pts, t as u32 + 2, sample));
+        }
+    }
+    samples.sort_by_key(|(pts, _, _)| *pts);
+    for (_, track, sample) in &samples {
+        writer.write_sample(*track, sample)?;
     }
     writer.write_end()?;
-    Ok(packets.len())
+    Ok((end - base) as f64 / 1e7 + 1.0 / clip.fps.max(1) as f64)
 }
 
 #[cfg(test)]
@@ -147,6 +177,10 @@ mod tests {
         nals.iter().flat_map(|n| [&[0, 0, 0, 1][..], n].concat()).collect()
     }
 
+    pub fn packet(pts: i64, keyframe: bool, data: &[u8]) -> Packet {
+        Packet { pts, keyframe, data: data.into() }
+    }
+
     #[test]
     fn splits_and_converts_nals() {
         let idr = [0x65, 0x88, 0x00, 0x00, 0x00, 0x12];
@@ -158,22 +192,26 @@ mod tests {
     }
 
     #[test]
-    fn mp4_roundtrip_starts_at_keyframe() {
+    fn mp4_roundtrip_with_audio_tracks() {
         let key = annexb(&[&SPS, &PPS, &[0x65, 1, 2, 3]]);
         let delta = annexb(&[&[0x41, 4, 5]]);
-        let packets: Vec<Packet> = (0..10)
-            .map(|i| Packet { pts: i * 166_667, keyframe: i % 5 == 1, data: if i % 5 == 1 { key.clone() } else { delta.clone() } })
-            .collect();
+        let video: Vec<Packet> = (0..10).map(|i| packet(i * 166_667, i % 5 == 1, if i % 5 == 1 { &key } else { &delta })).collect();
+        // ~21.3 ms AAC frames covering the same span, starting before the first keyframe.
+        let audio: Vec<Packet> = (0..80).map(|i| packet(i * 213_333, true, &[0x21, 0x10, 0x04])).collect();
+        let clip = Clip { width: 64, height: 64, fps: 60, sequence_header: None, video, audio: vec![audio.clone(), audio] };
         let path = std::env::temp_dir().join("clipzero_mux_test.mp4");
-        assert_eq!(write_mp4(&path, 64, 64, 60, None, &packets).unwrap(), 9);
+        let secs = write_mp4(&path, &clip).unwrap();
+        assert!((secs - 9.0 / 60.0).abs() < 0.01, "{secs}");
 
         let f = File::open(&path).unwrap();
         let size = f.metadata().unwrap().len();
         let mut r = mp4::Mp4Reader::read_header(std::io::BufReader::new(f), size).unwrap();
-        let track = r.tracks().get(&1).unwrap();
-        assert_eq!((track.width(), track.height(), track.sample_count()), (64, 64, 9));
-        let s1 = r.read_sample(1, 1).unwrap().unwrap();
-        assert!(s1.is_sync);
+        assert_eq!(r.tracks().len(), 3);
+        let v = r.tracks().get(&1).unwrap();
+        assert_eq!((v.width(), v.height(), v.sample_count()), (64, 64, 9));
+        // Audio is trimmed to the video span: frames 1..=7 (pts 213_333..=1_493_331 within 166_667..=1_500_003).
+        assert_eq!(r.tracks().get(&2).unwrap().sample_count(), 7);
+        assert!(r.read_sample(1, 1).unwrap().unwrap().is_sync);
         assert!(!r.read_sample(1, 2).unwrap().unwrap().is_sync);
         std::fs::remove_file(path).ok();
     }

@@ -1,0 +1,755 @@
+﻿//! The application: tray icon, global hotkey, game detection, notifications,
+//! autostart and the main window, all driven by one message loop (Slint's,
+//! which also dispatches the hidden tray window's messages).
+//!
+//! Nothing here polls. Wake-ups come from:
+//! - a foreground-window event hook (game detection),
+//! - a thread-pool wait on the game's process handle (game exit),
+//! - `WM_HOTKEY`, tray-icon messages, and messages posted by recording and save threads.
+
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicIsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
+        Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup},
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
+            LibraryLoader::GetModuleHandleW,
+            Threading::*,
+        },
+        UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+            Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey},
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{PCWSTR, w},
+};
+
+use slint::ComponentHandle;
+
+use crate::{
+    autostart,
+    capture::Target,
+    games::{Detector, Game},
+    hotkey,
+    log::{log, timestamp},
+    mux,
+    session::{EventSink, Session, SessionConfig, SessionEvent},
+    settings::{CaptureMode, Settings, app_dir},
+};
+
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_SESSION_EVENT: u32 = WM_APP + 2;
+const WM_CLIP_DONE: u32 = WM_APP + 3;
+const WM_GAME_EXIT: u32 = WM_APP + 4;
+const WM_FOREGROUND: u32 = WM_APP + 5;
+const WM_SECOND_INSTANCE: u32 = WM_APP + 6;
+const CLASS: PCWSTR = w!("ClipZero.Background");
+const HOTKEY_ID: i32 = 1;
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+const ID_SAVE: usize = 10;
+const ID_PAUSE: usize = 11;
+const ID_OPEN_FOLDER: usize = 12;
+const ID_SETTINGS: usize = 13;
+const ID_STARTUP: usize = 15;
+const ID_EXIT: usize = 16;
+const ID_OPEN: usize = 17;
+/// Settings page index in the window (see ui/main.slint).
+const PAGE_SETTINGS: i32 = 3;
+/// Tray icon selected with the keyboard (NIN_SELECT | NINF_KEY; not exported by the windows crate).
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with the app, now or, if the app is busy (e.g. inside a nested
+/// message loop) or still starting up, right after the current event.
+pub(crate) fn with_app(f: impl FnOnce(&mut App) + 'static) {
+    let f = RefCell::new(Some(f));
+    let run = move || {
+        APP.with(|a| match a.try_borrow_mut().as_deref_mut() {
+            Ok(Some(app)) => {
+                if let Some(f) = f.borrow_mut().take() {
+                    f(app);
+                }
+                true
+            }
+            _ => false,
+        })
+    };
+    if !run() {
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            run();
+        });
+    }
+}
+
+/// Like [`with_app`], for the main window; does nothing if it is closed.
+pub(crate) fn with_ui(f: impl FnOnce(&mut crate::ui::Ui) + 'static) {
+    with_app(|a| {
+        if let Some(ui) = a.ui.as_mut() {
+            f(ui);
+        }
+    });
+}
+
+fn main_hwnd() -> HWND {
+    HWND(MAIN_HWND.load(Ordering::Relaxed) as _)
+}
+
+/// Posts a message carrying a boxed payload to the main window; the receiver
+/// reclaims the box. If posting fails the payload is freed here.
+fn post_boxed<T>(msg: u32, payload: T) {
+    let p = Box::into_raw(Box::new(payload));
+    if unsafe { PostMessageW(Some(main_hwnd()), msg, WPARAM(p as usize), LPARAM(0)) }.is_err() {
+        drop(unsafe { Box::from_raw(p) });
+    }
+}
+
+struct Recording {
+    session: Session,
+    game: Game,
+    pid: u32,
+    hwnd: isize,
+    process: HANDLE,
+    wait: HANDLE,
+    id: u64,
+    started: Instant,
+}
+
+struct SavedClip {
+    path: PathBuf,
+    game: String,
+    seconds: f64,
+    bytes: u64,
+}
+
+pub(crate) struct App {
+    hwnd: HWND,
+    pub(crate) settings: Settings,
+    detector: Detector,
+    rec: Option<Recording>,
+    paused: bool,
+    small_icon: HICON,
+    large_icon: HICON,
+    last_clip: Option<PathBuf>,
+    next_id: u64,
+    /// (pid, failures) to stop restarting a session that keeps failing.
+    failures: (u32, u32),
+    taskbar_created: u32,
+    event_hook: HWINEVENTHOOK,
+    /// Clip saves in progress; joined on exit so a save is never cut off.
+    saves: Vec<std::thread::JoinHandle<()>>,
+    pub(crate) ui: Option<crate::ui::Ui>,
+    /// The last recording failure, shown in the window until the next recording starts.
+    problem: Option<String>,
+}
+
+/// Runs the background app until the user exits it. Returns the process exit code.
+pub fn run() -> i32 {
+    crate::log::init(&app_dir().join("clipzero.log"));
+    std::panic::set_hook(Box::new(|info| log(format!("panic: {info}"))));
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // One instance only; a second launch just tells the first one to say hello.
+        let _mutex = CreateMutexW(None, false, w!("Local\\ClipZero.SingleInstance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // Let the running instance bring its window to the front.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            if let Ok(h) = FindWindowW(CLASS, None) {
+                let _ = PostMessageW(Some(h), WM_SECOND_INSTANCE, WPARAM(0), LPARAM(0));
+            }
+            return 0;
+        }
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+            log(format!("Media Foundation unavailable: {e}"));
+            return 1;
+        }
+        let code = match create_app() {
+            // Slint's event loop pumps all of this thread's messages, including the tray window's.
+            Ok(()) => match slint::run_event_loop_until_quit() {
+                Ok(()) => 0,
+                Err(e) => {
+                    log(format!("event loop failed: {e}"));
+                    1
+                }
+            },
+            Err(e) => {
+                log(format!("startup failed: {e}"));
+                1
+            }
+        };
+        APP.with(|a| {
+            if let Some(app) = a.borrow_mut().take() {
+                app.shutdown();
+            }
+        });
+        let _ = MFShutdown();
+        code
+    }
+}
+
+unsafe fn create_app() -> windows::core::Result<()> {
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance.into(), lpszClassName: CLASS, ..Default::default() };
+        RegisterClassW(&class);
+        // A hidden top-level window (not message-only) so it receives TaskbarCreated
+        // and can own the tray menu.
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, w!("ClipZero"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(instance.into()), None)?;
+        MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+
+        let icon = |size: i32| CreateIconFromResourceEx(ICON_PNG, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR);
+        let small_icon = icon(GetSystemMetrics(SM_CXSMICON))?;
+        let large_icon = icon(GetSystemMetrics(SM_CXICON))?;
+        let (settings, settings_error) = Settings::load();
+        let event_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_win_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
+        let mut app = App {
+            hwnd,
+            detector: Detector::new(&settings),
+            settings,
+            rec: None,
+            paused: false,
+            small_icon,
+            large_icon,
+            last_clip: None,
+            next_id: 0,
+            failures: (0, 0),
+            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            event_hook,
+            saves: Vec::new(),
+            ui: None,
+            problem: None,
+        };
+        app.add_tray_icon();
+        app.apply_settings();
+        log(format!("ClipZero {} started; settings: {}", env!("CARGO_PKG_VERSION"), Settings::path().display()));
+        if let Some(e) = settings_error {
+            log(&e);
+            app.notify("Settings problem", &e, true);
+        }
+        // Autostart passes --background; a manual launch opens the window.
+        if !std::env::args().any(|a| a == "--background") {
+            app.show_window(None);
+        }
+        APP.with(|a| *a.borrow_mut() = Some(app));
+        // A game may already be running in the foreground.
+        let _ = PostMessageW(Some(hwnd), WM_FOREGROUND, WPARAM(GetForegroundWindow().0 as usize), LPARAM(0));
+        Ok(())
+    }
+}
+
+unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, id_object: i32, _: i32, _: u32, _: u32) {
+    if id_object == OBJID_WINDOW.0 {
+        let _ = unsafe { PostMessageW(Some(main_hwnd()), WM_FOREGROUND, WPARAM(hwnd.0 as usize), LPARAM(0)) };
+    }
+}
+
+unsafe extern "system" fn on_process_exit(pid: *mut c_void, _timed_out: u8) {
+    let _ = unsafe { PostMessageW(Some(main_hwnd()), WM_GAME_EXIT, WPARAM(pid as usize), LPARAM(0)) };
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        // The context menu runs a modal loop, so it is shown without holding the app borrow.
+        if msg == WM_TRAY && (lparam.0 as u32 & 0xffff) == WM_CONTEXTMENU {
+            let menu = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(App::build_menu)));
+            if let Some(Ok(menu)) = menu {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let _ = SetForegroundWindow(hwnd);
+                let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, None, hwnd, None);
+                let _ = DestroyMenu(menu);
+                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+                if cmd.0 != 0 {
+                    let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(cmd.0 as usize), LPARAM(0));
+                }
+            }
+            return LRESULT(0);
+        }
+        let result = APP.with(|a| match a.try_borrow_mut() {
+            Ok(mut a) => Ok(a.as_mut().and_then(|app| app.handle(msg, wparam, lparam))),
+            Err(_) => Err(()),
+        });
+        match result {
+            Ok(Some(r)) => r,
+            // Re-entered while the app is busy (a nested message loop): handle it later.
+            Err(()) if (WM_APP..WM_APP + 0x100).contains(&msg) || msg == WM_HOTKEY || msg == WM_COMMAND => {
+                let _ = PostMessageW(Some(hwnd), msg, wparam, lparam);
+                LRESULT(0)
+            }
+            _ => {
+                if msg == WM_DESTROY {
+                    let _ = slint::quit_event_loop();
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+    }
+}
+
+fn wide_copy(dst: &mut [u16], s: &str) {
+    let n = dst.len() - 1;
+    for (d, c) in dst.iter_mut().zip(s.encode_utf16().take(n).chain(std::iter::repeat(0))) {
+        *d = c;
+    }
+}
+
+fn sanitize(name: &str) -> String {
+    name.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect::<String>().trim().to_string()
+}
+
+pub(crate) fn open_in_explorer(path: &Path, select: bool) {
+    let mut cmd = std::process::Command::new("explorer.exe");
+    if select {
+        cmd.arg(format!("/select,{}", path.display()));
+    } else {
+        cmd.arg(path);
+    }
+    let _ = cmd.spawn();
+}
+
+impl App {
+    fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_TRAY => match lparam.0 as u32 & 0xffff {
+                // Left click (or Enter) on the tray icon.
+                NIN_SELECT | NIN_KEYSELECT => self.show_window(None),
+                NIN_BALLOONUSERCLICK => match &self.last_clip {
+                    Some(p) => open_in_explorer(p, true),
+                    None => self.open_clips_folder(),
+                },
+                _ => {}
+            },
+            WM_HOTKEY => self.save_clip(),
+            WM_COMMAND => self.command(wparam.0 & 0xffff),
+            WM_FOREGROUND => self.on_foreground(HWND(wparam.0 as _)),
+            WM_GAME_EXIT => self.on_game_exit(wparam.0 as u32),
+            WM_SESSION_EVENT => {
+                let (id, event) = *unsafe { Box::from_raw(wparam.0 as *mut (u64, SessionEvent)) };
+                self.on_session_event(id, event);
+            }
+            WM_CLIP_DONE => {
+                let result = *unsafe { Box::from_raw(wparam.0 as *mut Result<SavedClip, String>) };
+                self.on_clip_done(result);
+            }
+            WM_SECOND_INSTANCE => self.show_window(None),
+            m if m == self.taskbar_created => self.add_tray_icon(),
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
+    fn command(&mut self, id: usize) {
+        match id {
+            ID_SAVE => self.save_clip(),
+            ID_PAUSE => {
+                self.paused = !self.paused;
+                if self.paused {
+                    self.stop_recording("paused");
+                } else {
+                    self.on_foreground(unsafe { GetForegroundWindow() });
+                }
+                self.update_tooltip();
+            }
+            ID_OPEN => self.show_window(None),
+            ID_OPEN_FOLDER => self.open_clips_folder(),
+            ID_SETTINGS => self.show_window(Some(PAGE_SETTINGS)),
+            ID_STARTUP => {
+                let on = !autostart::is_enabled();
+                self.update_settings(|s| s.launch_on_startup = on);
+            }
+            ID_EXIT => unsafe {
+                // Remove the icon while the window still exists so it doesn't linger in the tray.
+                let _ = Shell_NotifyIconW(NIM_DELETE, &self.icon_data());
+                let _ = DestroyWindow(self.hwnd);
+            },
+            _ => {}
+        }
+    }
+
+    fn build_menu(&self) -> windows::core::Result<HMENU> {
+        unsafe {
+            let menu = CreatePopupMenu()?;
+            let item = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
+                let t: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                AppendMenuW(menu, flags, id, PCWSTR(t.as_ptr()))
+            };
+            item(MF_STRING, ID_OPEN, "Open ClipZero")?;
+            SetMenuDefaultItem(menu, ID_OPEN as u32, 0)?;
+            item(MF_STRING | MF_GRAYED, 0, &self.status())?;
+            AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+            let save_flags = if self.rec.is_some() { MF_STRING } else { MF_STRING | MF_GRAYED };
+            item(save_flags, ID_SAVE, &format!("Save clip\t{}", self.settings.hotkey))?;
+            item(MF_STRING, ID_PAUSE, if self.paused { "Resume recording" } else { "Pause recording" })?;
+            AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+            item(MF_STRING, ID_OPEN_FOLDER, "Open clips folder")?;
+            item(MF_STRING, ID_SETTINGS, "Settings")?;
+            let startup = if autostart::is_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
+            item(startup, ID_STARTUP, "Launch on Windows startup")?;
+            AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+            item(MF_STRING, ID_EXIT, "Exit ClipZero")?;
+            Ok(menu)
+        }
+    }
+
+    fn status(&self) -> String {
+        match (&self.rec, self.paused) {
+            (_, true) => "Paused".into(),
+            (Some(r), _) => format!("Recording {}", r.game.name),
+            (None, _) if !self.settings.detect_games => "Game detection is off".into(),
+            (None, _) => "Waiting for a game".into(),
+        }
+    }
+
+    /// Replaces the settings: saves them and applies what takes effect immediately.
+    pub(crate) fn set_settings(&mut self, new: Settings) {
+        if new == self.settings {
+            return;
+        }
+        let dir_changed = new.clips_dir != self.settings.clips_dir;
+        self.settings = new;
+        if let Err(e) = self.settings.save() {
+            log(format!("could not save settings: {e}"));
+            self.notify("Could not save settings", &e.to_string(), true);
+        }
+        self.detector = Detector::new(&self.settings);
+        self.apply_settings();
+        if let Some(ui) = &mut self.ui {
+            ui.load_settings(&self.settings);
+            if dir_changed {
+                ui.sync();
+            }
+        }
+        // Stop recording a game that was just excluded (or detection turned off);
+        // start recording one that just became recordable.
+        if let Some(r) = &self.rec
+            && (!self.settings.detect_games || self.detector.match_window(HWND(r.hwnd as _)).is_none())
+        {
+            self.stop_recording("no longer selected");
+        }
+        if self.rec.is_none() {
+            self.on_foreground(unsafe { GetForegroundWindow() });
+        }
+    }
+
+    pub(crate) fn update_settings(&mut self, f: impl FnOnce(&mut Settings)) {
+        let mut s = self.settings.clone();
+        f(&mut s);
+        self.set_settings(s);
+    }
+
+    /// While the window records a new hotkey, the current one must not fire.
+    pub(crate) fn suspend_hotkey(&self) {
+        let _ = unsafe { UnregisterHotKey(Some(self.hwnd), HOTKEY_ID) };
+    }
+
+    /// Applies settings that take effect immediately: hotkey and autostart.
+    pub(crate) fn apply_settings(&mut self) {
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
+            match hotkey::parse(&self.settings.hotkey) {
+                Some((mods, vk)) => {
+                    if RegisterHotKey(Some(self.hwnd), HOTKEY_ID, mods, vk).is_err() {
+                        let msg = format!("{} is already used by another app. Choose another key in Settings.", self.settings.hotkey);
+                        log(&msg);
+                        self.notify("Hotkey unavailable", &msg, true);
+                    }
+                }
+                None => self.notify("Invalid hotkey", &format!("\"{}\" is not a valid hotkey, e.g. \"F8\" or \"Alt+F10\".", self.settings.hotkey), true),
+            }
+        }
+        if autostart::is_enabled() != self.settings.launch_on_startup
+            && let Err(e) = autostart::set(self.settings.launch_on_startup)
+        {
+            log(format!("could not change startup setting: {e}"));
+        }
+        self.update_tooltip();
+    }
+
+    fn on_foreground(&mut self, hwnd: HWND) {
+        if self.paused || !self.settings.detect_games || hwnd.is_invalid() {
+            return;
+        }
+        let Some((game, pid)) = self.detector.match_window(hwnd) else { return };
+        if let Some(r) = &self.rec {
+            if r.pid != pid || r.hwnd == hwnd.0 as isize {
+                return; // keep recording the current game
+            }
+            // Same game, new window: switch only if the captured one is gone (e.g. a
+            // launcher or splash replaced by the real game window).
+            let old = HWND(r.hwnd as _);
+            if unsafe { IsWindow(Some(old)).as_bool() && IsWindowVisible(old).as_bool() } {
+                return;
+            }
+            self.stop_recording("game window changed");
+        }
+        // Ignore tool windows and tiny dialogs.
+        let mut rc = RECT::default();
+        let visible = unsafe { IsWindowVisible(hwnd).as_bool() && GetClientRect(hwnd, &mut rc).is_ok() };
+        if !visible || rc.right < 320 || rc.bottom < 240 {
+            return;
+        }
+        self.start_recording(game, pid, hwnd);
+    }
+
+    fn start_recording(&mut self, game: Game, pid: u32, hwnd: HWND) {
+        let s = &self.settings;
+        let target = match s.capture {
+            CaptureMode::Window => Target::Window(hwnd.0 as isize),
+            CaptureMode::Monitor => Target::Monitor(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize),
+        };
+        // Watch for the game exiting without polling: a thread-pool wait on its process handle.
+        let (process, wait) = unsafe {
+            let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+                log(format!("cannot watch {} (pid {pid}); not recording it", game.name));
+                return;
+            };
+            let mut wait = HANDLE::default();
+            if RegisterWaitForSingleObject(&mut wait, process, Some(on_process_exit), Some(pid as usize as *const c_void), INFINITE, WT_EXECUTEONLYONCE).is_err() {
+                let _ = CloseHandle(process);
+                return;
+            }
+            (process, wait)
+        };
+        let cfg = SessionConfig {
+            target,
+            fps: s.fps,
+            bitrate: s.bitrate_mbps * 1_000_000,
+            height: s.height,
+            replay_seconds: s.replay_seconds,
+            system_audio: s.system_audio,
+            microphone: s.microphone,
+            system_device: s.system_audio_device.clone(),
+            microphone_device: s.microphone_device.clone(),
+            encoder: s.encoder.clone(),
+            stats_interval: Duration::from_secs(60),
+        };
+        self.next_id += 1;
+        let id = self.next_id;
+        let sink: EventSink = Arc::new(move |e| post_boxed(WM_SESSION_EVENT, (id, e)));
+        log(format!("recording {} (pid {pid}, {:?})", game.name, s.capture));
+        let session = Session::start(cfg, sink);
+        let body = format!("Press {} to save the last {} seconds.", s.hotkey, s.replay_seconds);
+        self.rec = Some(Recording { session, game, pid, hwnd: hwnd.0 as isize, process, wait, id, started: Instant::now() });
+        self.problem = None;
+        self.notify(&format!("Recording {}", self.rec.as_ref().unwrap().game.name), &body, false);
+        self.update_tooltip();
+    }
+
+    fn stop_recording(&mut self, reason: &str) {
+        if let Some(r) = self.rec.take() {
+            unsafe {
+                // Blocks until a running callback finishes, so `process` is safe to close.
+                let _ = UnregisterWaitEx(r.wait, Some(INVALID_HANDLE_VALUE));
+                let _ = CloseHandle(r.process);
+            }
+            r.session.stop();
+            log(format!("stopped recording {} ({reason})", r.game.name));
+        }
+        self.update_tooltip();
+    }
+
+    fn on_game_exit(&mut self, pid: u32) {
+        if self.rec.as_ref().is_some_and(|r| r.pid == pid) {
+            self.stop_recording("game exited");
+            // Another game may be in the foreground already.
+            self.on_foreground(unsafe { GetForegroundWindow() });
+        }
+    }
+
+    fn on_session_event(&mut self, id: u64, event: SessionEvent) {
+        let Some(r) = self.rec.as_ref().filter(|r| r.id == id) else { return };
+        match event {
+            SessionEvent::Started { encoder, width, height } => log(format!("{}: {encoder}, {width}x{height}", r.game.name)),
+            SessionEvent::Stats(s) => log(format!("stats: {s}")),
+            SessionEvent::Warning(w) => log(format!("warning: {w}")),
+            SessionEvent::CaptureClosed => {
+                log(format!("{}: captured window closed", r.game.name));
+                // If the game moved to a new window that is already in front, follow it.
+                let fg = unsafe { GetForegroundWindow() };
+                self.on_foreground(fg);
+            }
+            SessionEvent::Failed(e) => {
+                let (game, pid, hwnd) = (r.game.clone(), r.pid, HWND(r.hwnd as _));
+                log(format!("{}: recording failed: {e}", game.name));
+                self.stop_recording("failure");
+                self.failures = if self.failures.0 == pid { (pid, self.failures.1 + 1) } else { (pid, 1) };
+                if self.failures.1 <= 2 && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    log("restarting recording");
+                    self.start_recording(game, pid, hwnd);
+                } else {
+                    self.notify("Recording stopped", &format!("{}: {e}", game.name), true);
+                    self.problem = Some(format!("Recording {} failed", game.name));
+                    self.update_tooltip();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn save_clip(&mut self) {
+        let Some(r) = &self.rec else {
+            let why = if self.paused { "Recording is paused." } else { "No game detected. You can add games on the Games page." };
+            return self.notify("Not recording", why, true);
+        };
+        let Some(clip) = r.session.clip() else {
+            return self.notify("Nothing to save yet", "Recording has only just started.", true);
+        };
+        let game = r.game.name.clone();
+        let dir = self.settings.clips_dir.join(sanitize(&game));
+        let base = format!("{} {}", sanitize(&game), timestamp());
+        self.saves.retain(|h| !h.is_finished());
+        self.saves.push(std::thread::spawn(move || {
+            let result = (|| -> Result<SavedClip, Box<dyn std::error::Error + Send + Sync>> {
+                std::fs::create_dir_all(&dir)?;
+                let path = (1..).map(|i| dir.join(if i == 1 { format!("{base}.mp4") } else { format!("{base} ({i}).mp4") })).find(|p| !p.exists()).unwrap();
+                // Write under a temporary name so an interrupted save never leaves a broken .mp4.
+                let part = path.with_extension("mp4.part");
+                let seconds = mux::write_mp4(&part, &clip).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&part);
+                })?;
+                std::fs::rename(&part, &path)?;
+                let bytes = std::fs::metadata(&path)?.len();
+                Ok(SavedClip { path, game, seconds, bytes })
+            })();
+            post_boxed(WM_CLIP_DONE, result.map_err(|e| e.to_string()));
+        }));
+    }
+
+    fn on_clip_done(&mut self, result: Result<SavedClip, String>) {
+        match result {
+            Ok(c) => {
+                log(format!("saved {} ({:.1} s, {} bytes)", c.path.display(), c.seconds, c.bytes));
+                let body = format!("{} · {:.0} s · {:.1} MB\nClick to show in folder.", c.game, c.seconds, c.bytes as f64 / 1048576.0);
+                self.last_clip = Some(c.path);
+                self.notify("Clip saved", &body, false);
+                if let Some(ui) = &self.ui {
+                    ui.sync();
+                    ui.toast(&format!("Clip saved: {} · {:.0} s", c.game, c.seconds));
+                }
+            }
+            Err(e) => {
+                log(format!("saving clip failed: {e}"));
+                self.notify("Could not save clip", &e, true);
+            }
+        }
+    }
+
+    /// Opens the main window (on `page`, if given) or brings it to the front.
+    fn show_window(&mut self, page: Option<i32>) {
+        if self.ui.is_none() {
+            match crate::ui::Ui::new(&self.settings) {
+                Ok(ui) => {
+                    ui.window.window().on_close_requested(|| {
+                        // Dropped outside this callback: the window is still being used here.
+                        slint::Timer::single_shot(Duration::ZERO, || with_app(App::on_window_closed));
+                        slint::CloseRequestResponse::HideWindow
+                    });
+                    self.ui = Some(ui);
+                }
+                Err(e) => return log(format!("cannot open window: {e}")),
+            }
+        }
+        self.update_tooltip();
+        self.ui.as_ref().unwrap().show(page);
+    }
+
+    fn on_window_closed(&mut self) {
+        self.ui = None;
+        if !self.settings.close_hint_shown {
+            self.notify("ClipZero is still running", "It keeps recording games from the system tray. Exit it from the tray menu.", false);
+            self.update_settings(|s| s.close_hint_shown = true);
+        }
+    }
+
+    pub(crate) fn open_clips_folder(&self) {
+        let _ = std::fs::create_dir_all(&self.settings.clips_dir);
+        open_in_explorer(&self.settings.clips_dir, false);
+    }
+
+    fn icon_data(&self) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: 1, ..Default::default() }
+    }
+
+    fn add_tray_icon(&self) {
+        let mut nid = self.icon_data();
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = self.small_icon;
+        wide_copy(&mut nid.szTip, &format!("ClipZero – {}", self.status()));
+        nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        }
+    }
+
+    /// Shows the current status in the tray tooltip and the window.
+    fn update_tooltip(&self) {
+        if let Some(ui) = &self.ui {
+            let (kind, detail) = match (&self.rec, self.paused, &self.problem) {
+                (_, true, _) => (2, "Resume from the tray menu".to_string()),
+                (Some(_), ..) => (1, format!("Press {} to clip", self.settings.hotkey)),
+                (None, _, Some(p)) => (3, p.clone()),
+                (None, ..) if !self.settings.detect_games => (0, "Turn it on in Settings".to_string()),
+                (None, ..) => (0, "Start a game to record".to_string()),
+            };
+            ui.set_status(kind, &self.status(), &detail, self.rec.as_ref().filter(|_| !self.paused).map(|r| (r.game.name.as_str(), r.started)));
+        }
+        let mut nid = self.icon_data();
+        nid.uFlags = NIF_TIP | NIF_SHOWTIP;
+        wide_copy(&mut nid.szTip, &format!("ClipZero – {}", self.status()));
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+    }
+
+    /// Shows a Windows notification from the tray icon. Errors are shown even
+    /// when notifications are turned off.
+    fn notify(&self, title: &str, text: &str, important: bool) {
+        if !self.settings.notifications && !important {
+            return;
+        }
+        let mut nid = self.icon_data();
+        nid.uFlags = NIF_INFO;
+        wide_copy(&mut nid.szInfoTitle, title);
+        wide_copy(&mut nid.szInfo, text);
+        nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND;
+        nid.hBalloonIcon = self.large_icon;
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+    }
+
+    fn shutdown(mut self) {
+        self.stop_recording("exit");
+        for save in self.saves.drain(..) {
+            let _ = save.join();
+        }
+        unsafe {
+            let _ = UnhookWinEvent(self.event_hook);
+            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &self.icon_data());
+            let _ = DestroyIcon(self.small_icon);
+            let _ = DestroyIcon(self.large_icon);
+        }
+        log("ClipZero exited");
+    }
+}

@@ -1,5 +1,6 @@
-# Benchmarks the recording pipeline: runs `clipzero record`, samples GPU engine
-# utilisation of the ClipZero process, then validates the output with ffprobe.
+# Benchmarks the recording pipeline: runs `clipzero-record` (full session:
+# capture, hardware encode, system audio, replay buffer), samples GPU engine
+# utilisation of the process, then validates the output with ffprobe.
 #
 #   .\scripts\bench.ps1 -Seconds 30 -Fps 60 [-Height 1080] [-Load]
 #
@@ -15,7 +16,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$exe = Join-Path $root 'target\release\clipzero.exe'
+$exe = Join-Path $root 'target\release\clipzero-record.exe'
 $outDir = Join-Path $root 'target\bench'
 New-Item -ItemType Directory -Force $outDir | Out-Null
 $out = Join-Path $outDir "bench_${Seconds}s_${Fps}fps.mp4"
@@ -27,7 +28,7 @@ if ($Load) {
     Start-Sleep -Seconds 2
 }
 
-$recArgs = @('record', '--seconds', $Seconds, '--fps', $Fps, '--bitrate-mbps', $BitrateMbps, '--out', $out)
+$recArgs = @('--seconds', $Seconds, '--fps', $Fps, '--bitrate-mbps', $BitrateMbps, '--out', $out)
 if ($Height -gt 0) { $recArgs += @('--height', $Height) }
 $proc = Start-Process $exe -ArgumentList $recArgs -PassThru -NoNewWindow -RedirectStandardOutput $log
 $null = $proc.Handle  # Windows PowerShell only reports ExitCode if the handle was opened

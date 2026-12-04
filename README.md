@@ -8,25 +8,88 @@ Record in the background, press a hotkey, keep the last few seconds of gameplay.
 **No ads. No subscriptions. No watermarks. No accounts. No telemetry. No hosted backend.**
 Your clips stay on your machine, or go to storage *you* own.
 
-> **Status: early development (milestone 2 of 10).** What exists today is a
-> command-line recording proof of concept: GPU capture + hardware encoding to MP4.
-> There is no UI, replay buffer, audio, hotkey or tray icon yet. See
-> [DEVELOPMENT.md](DEVELOPMENT.md) for exactly what works and what is planned.
+> **Status: early development (milestones 1–6 of 10 done).** ClipZero runs in
+> the system tray, detects games, keeps a replay buffer with game audio
+> (and optionally your microphone) and saves clips on a hotkey. The main window
+> has a clip library, game list, settings and storage overview. Clips open in
+> your default video player; built-in playback, trimming and cloud uploads are
+> not done yet. See [DEVELOPMENT.md](DEVELOPMENT.md) for exactly what works.
 
 ![UI concept](docs/ui-concept.webp)
+
+## Using it
+
+1. Start `clipzero.exe`. The ClipZero window opens and an icon appears in the
+   system tray. Closing the window keeps ClipZero running in the tray (it then
+   uses about 3–12 MB of memory); click the tray icon to open it again.
+2. Launch a supported game. ClipZero notices when its window comes to the
+   front and starts recording into a replay buffer (30 s by default).
+3. Press **F8** (or *Quick Clip* in the window) to save the last 30 seconds.
+   A notification confirms it. Clips go to `Videos\ClipZero\<Game>\`.
+4. When the game exits, recording stops and the buffer is freed.
+
+The window has five pages:
+
+- **Home**: recording status, Quick Clip, totals and your most recent clips.
+- **Library**: every clip with its thumbnail. Search, filter by game and date,
+  sort, and use each clip's ⋮ menu to open it, show it in its folder, rename it,
+  or move it to the Recycle Bin. Clicking a clip opens it in your default player.
+- **Games**: the games ClipZero records. Turn any of them off, or *Add game…*
+  to pick any `.exe`.
+- **Settings**: resolution, frame rate, clip length, bitrate, encoder, capture
+  mode, audio tracks and devices, the Quick Clip hotkey, startup, notifications,
+  clips folder.
+- **Storage**: space used by clips, per game, and free space on the drive.
+
+Right-click the tray icon for: open, save clip, pause/resume, open clips folder,
+settings, launch on Windows startup, and exit. With *Launch on Windows startup*
+on, ClipZero starts in the tray without opening its window.
+
+### Settings file
+
+Everything on the Settings and Games pages is stored in
+`%APPDATA%\ClipZero\settings.json`. You can also edit it by hand while
+ClipZero is not running:
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `replay_seconds` | `30` | Length of saved clips (5–600) |
+| `fps` | `60` | Recording frame rate (10–240) |
+| `bitrate_mbps` | `20` | Video bitrate |
+| `height` | `null` | Output height, e.g. `1080`; `null` = monitor's native resolution |
+| `encoder` | `"auto"` | Or part of the hardware encoder's name: `"NVIDIA"`, `"AMD"`, `"Quick Sync"` |
+| `capture` | `"window"` | `"window"` records only the game window; `"monitor"` the whole screen |
+| `system_audio` / `microphone` | `true` / `false` | Separate audio tracks in the clip |
+| `system_audio_device` / `microphone_device` | `null` | Audio endpoint id; `null` follows the Windows default |
+| `hotkey` | `"F8"` | e.g. `"Alt+F10"`, `"Ctrl+Shift+S"` |
+| `clips_dir` | `Videos\ClipZero` | Where clips are saved |
+| `launch_on_startup` | `false` | Start with Windows (also in the tray menu) |
+| `notifications` | `true` | Errors are always shown |
+| `detect_games` | `true` | Turn automatic recording off |
+| `custom_games` | `[]` | Games to add, e.g. `[{"name": "My Game", "exe": "mygame.exe"}]` |
+| `excluded_games` | `[]` | Executables never to record, e.g. `["javaw.exe"]` |
+
+The built-in game list is [src/games.json](src/games.json); additions welcome.
+Recording changes apply from the next game session; everything else applies immediately.
+
+The clip library index (`%APPDATA%\ClipZero\library.db`, SQLite) is only a
+cache: the clips folder is the source of truth and is rescanned whenever the
+window opens. Thumbnails come from Windows' own thumbnail cache.
 
 ## How it records
 
 ```
 Windows Graphics Capture ──GPU copy──▶ D3D11 video processor ──NV12──▶ hardware H.264 encoder (MFT)
-   (BGRA texture)                       (color convert + scale)          NVENC / AMF / Quick Sync
-                                                                                  │ compressed packets
-                                                                                  ▼
-                                                                           MP4 mux (no re-encode)
+   (game window texture)                (color convert + scale)          NVENC / AMF / Quick Sync
+                                                                                  │
+WASAPI (system loopback, microphone) ──▶ AAC encoder ─────────────┐               │ compressed packets
+                                                                  ▼               ▼
+                                                     replay ring buffer (bounded) ──hotkey──▶ MP4 (no re-encode)
 ```
 
 Frames stay on the GPU end to end; only the compressed bitstream reaches the CPU.
-No DLL injection into game processes.
+No DLL injection into game processes. Game detection reacts to foreground-window
+changes and process-exit notifications; nothing polls.
 
 ## Requirements
 
@@ -49,33 +112,32 @@ No DLL injection into game processes.
    cargo build --release
    cargo test
    ```
+   This produces `target\release\clipzero.exe` (the tray app) and
+   `target\release\clipzero-record.exe` (a command-line recorder for testing).
 
-## Running the proof of concept
+## Testing and benchmarking
 
-```powershell
-.\target\release\clipzero.exe record --seconds 10 --fps 60 --out clip.mp4
-```
-
-Options: `--seconds N`, `--fps N` (1–240), `--bitrate-mbps N`, `--height N`
-(scale, keeps aspect ratio), `--out FILE`. It records the primary monitor and
-prints CPU, memory, dropped frames and bitstream size every second.
-
-### Benchmarking
+These scripts need [FFmpeg](https://ffmpeg.org) (`ffplay`, `ffprobe`) on `PATH`
+for test content and validation; ClipZero itself does not use FFmpeg.
 
 ```powershell
-.\scripts\bench.ps1 -Seconds 30 -Fps 60 -Load
+.\scripts\smoke-app.ps1                    # end-to-end: detection, hotkey save, resize, window status, game exit, single instance
+.\scripts\bench.ps1 -Seconds 30 -Load      # CPU, memory, dropped frames, GPU engine usage, output validation
+.\target\release\clipzero-record.exe --seconds 10 --mic --out clip.mp4
 ```
 
-This records while sampling the process's GPU engine usage and then validates
-the file with `ffprobe` (needs [FFmpeg](https://ffmpeg.org) on `PATH`; ClipZero
-itself does not use FFmpeg). `-Load` shows an animated test pattern; for
-meaningful numbers, run it with a game in the foreground instead.
+`smoke-app.ps1` temporarily replaces your settings file and restores it afterwards.
+For meaningful benchmark numbers, run `bench.ps1` without `-Load` while a game is in the foreground.
+
+## Logs
+
+`%APPDATA%\ClipZero\clipzero.log` — local only, never uploaded. Includes a
+diagnostics line (CPU, memory, dropped frames, buffer size) every minute while recording.
 
 ## Packaging
 
-For now, `cargo build --release` produces a single self-contained
-`target\release\clipzero.exe` (no runtime DLLs beyond what ships with Windows).
-An installer is planned for milestone 10.
+For now, `cargo build --release` produces self-contained executables (no
+runtime DLLs beyond what ships with Windows). An installer is planned for milestone 10.
 
 ## Contributing
 
@@ -87,3 +149,7 @@ recording path.
 ## License
 
 [MIT](LICENSE)
+
+The user interface is built with [Slint](https://slint.dev), used under the
+Slint Royalty-free Desktop License 2.0; its required *About Slint* notice is on
+the Settings page. ClipZero's own code is MIT.

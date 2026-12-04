@@ -32,6 +32,12 @@ fn cpu_time_100ns() -> u64 {
     }
 }
 
+impl Default for ProcessMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProcessMonitor {
     pub fn new() -> Self {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
