@@ -17,7 +17,7 @@ use windows::{
 
 use crate::cloud::{Error, hex, http, sha256};
 
-pub const MANIFEST_URL: &str = "https://clipzero.app/update.json";
+pub const MANIFEST_URL: &str = "https://github.com/al3xwarrior/ClipZero/releases/latest/download/update.json";
 /// Must match `AppUserModelID` on the installer's Start-menu shortcut.
 pub const APP_ID: &str = "ClipZero.ClipZero";
 /// The release key's public half (X ‖ Y). The private half signs releases (`examples/sign_update.rs`).
