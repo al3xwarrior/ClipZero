@@ -21,7 +21,7 @@ pub const MANIFEST_URL: &str = "https://clipzero.app/update.json";
 /// Must match `AppUserModelID` on the installer's Start-menu shortcut.
 pub const APP_ID: &str = "ClipZero.ClipZero";
 /// The release key's public half (X ‖ Y). The private half signs releases (`examples/sign_update.rs`).
-const PUBLIC_KEY: &str = "1289d1a3e2c817008fabde91533be91b5c4cb0a51077cbcdd50f4ffb19c8d18b1fa0f81e0674f224690cfe135ee4d53ae6b8ca4444415d7ca5d6f292acd56e1d";
+const PUBLIC_KEY: &str = "eb0ee134b7d298f8963d17bb08865df0ec09215a3bea9da57d8321f77db8873da6bb9022d7cfe2037a8a3225c1389bd341931013810689227d21035890adb2a3";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Update {
