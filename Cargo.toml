@@ -1,6 +1,6 @@
 [package]
 name = "clipzero"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Free, open-source, lightweight game clipping for Windows"
 license = "MIT"
