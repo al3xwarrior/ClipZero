@@ -19,7 +19,7 @@ Your clips stay on your machine, or go to storage *you* own.
 ## Install
 
 Download `ClipZero-Setup-x.y.z.exe` from the
-[latest release](https://github.com/OWNER/clipzero/releases/latest) and run it. It installs
+[latest release](https://github.com/al3xwarrior/ClipZero/releases/latest) and run it. It installs
 for your user only (no admin prompt), adds ClipZero to the Start menu, and can start it with
 Windows. Uninstall from *Settings › Apps*; your clips are kept. A portable `.zip` is there too.
 
@@ -146,6 +146,9 @@ changes and process-exit notifications; nothing polls.
 
 ## Building from source
 
+For the full walkthrough (building, the installer and publishing updates), see
+[docs/BUILDING.md](docs/BUILDING.md).
+
 1. **Visual Studio 2022 C++ build tools.** Either Visual Studio 2022 with the
    *Desktop development with C++* workload, or the standalone
    [Build Tools for Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
@@ -187,7 +190,7 @@ diagnostics line (CPU, memory, dropped frames, buffer size) every minute while r
 ## Packaging and releases
 
 `cargo build --release` produces self-contained executables (no runtime DLLs
-beyond what ships with Windows). `scriptselease.ps1` builds the installer
+beyond what ships with Windows). `scripts/release.ps1` builds the installer
 (Inno Setup), the portable zip and the signed update manifest; pushing a
 `v*` tag does the same on GitHub Actions and publishes the release. See
 [docs/RELEASING.md](docs/RELEASING.md).

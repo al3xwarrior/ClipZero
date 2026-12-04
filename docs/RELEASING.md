@@ -1,5 +1,7 @@
 # Releasing ClipZero
 
+For a step-by-step walkthrough (building, the installer and your first release), see [BUILDING.md](BUILDING.md). This page explains how the pipeline and the updater work.
+
 A release is a Git tag. GitHub Actions builds it and publishes a GitHub release with:
 
 | File | What it is |
@@ -11,7 +13,7 @@ A release is a Git tag. GitHub Actions builds it and publishes a GitHub release 
 
 ## One-time setup
 
-1. **Push the code to GitHub** and replace `OWNER/clipzero` in `README.md` with the real repository.
+1. **Push the code to GitHub** (the repository is `al3xwarrior/ClipZero`).
 2. **Add the update signing key as a secret.** The key pair was generated with
    `cargo run --release --example sign_update -- keygen`. Its public half is built into
    `src/update.rs`, and its private half is in `%USERPROFILE%\ClipZero-update-signing-key.txt`.
@@ -23,7 +25,7 @@ A release is a Git tag. GitHub Actions builds it and publishes a GitHub release 
    - If the key **leaks**, someone could sign a malicious update. Treat it like a password.
 4. **Serve `update.json` from the website.** ClipZero asks `https://clipzero.app/update.json`.
    The simplest setup is a redirect on the site to
-   `https://github.com/OWNER/clipzero/releases/latest/download/update.json`.
+   `https://github.com/al3xwarrior/ClipZero/releases/latest/download/update.json`.
    - With a static site in Coolify, add the redirect in the site's configuration. With Caddy or nginx in
      front of it, use a 302 rule for `/update.json`.
    - You can instead copy `update.json` into the site's public files for each release. Then you decide
@@ -56,7 +58,7 @@ link directly. The updater compares only the numbers, so give each test build it
 ```powershell
 winget install JRSoftware.InnoSetup
 $env:CLIPZERO_UPDATE_KEY = Get-Content $env:USERPROFILE\ClipZero-update-signing-key.txt
-.\scripts\release.ps1 -Repo OWNER/clipzero
+.\scripts\release.ps1 -Repo al3xwarrior/ClipZero
 ```
 
 Output goes to `dist\`. Without `CLIPZERO_UPDATE_KEY`, everything except `update.json` is built.
