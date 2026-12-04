@@ -236,6 +236,9 @@ fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &
                 _ => {}
             }
         }
+        // Track 0 is game audio, track 1 the microphone, as in the file (and as trimming counts them).
+        let order = audio_streams(path)?;
+        tracks.sort_by_key(|t| order.iter().position(|&s| s == t.stream));
         let (vstream, native) = video.ok_or_else(|| windows::core::Error::new(MF_E_INVALIDMEDIATYPE, "the clip has no video"))?;
 
         let size = native.GetUINT64(&MF_MT_FRAME_SIZE)?;
@@ -456,6 +459,70 @@ fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &
                 last_report = Instant::now();
             }
         }
+    }
+}
+
+/// Source reader stream indexes of the audio tracks, in the file's track order: the order the
+/// track switches and trimming use (ClipZero writes game audio, then the microphone). Media
+/// Foundation lists MP4 tracks in its own order (reversed, in practice), so each stream is
+/// matched to its track by its compressed frames. Identical tracks match either way, which is fine.
+pub(crate) fn audio_streams(path: &Path) -> Result<Vec<u32>> {
+    let hash = |bytes: &[u8]| bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3));
+    unsafe {
+        // Compressed data as stored: no decoder is loaded.
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        let mut streams: Vec<(u32, Vec<u64>)> = Vec::new();
+        for i in 0.. {
+            let Ok(t) = reader.GetNativeMediaType(i, 0) else { break };
+            if t.GetGUID(&MF_MT_MAJOR_TYPE)? == MFMediaType_Audio {
+                streams.push((i, Vec::new()));
+            }
+        }
+        if streams.len() < 2 {
+            return Ok(streams.into_iter().map(|s| s.0).collect());
+        }
+        // All at once: the source reads the file once, in order.
+        for (s, _) in &streams {
+            reader.SetStreamSelection(*s, true)?;
+        }
+        let mut open = streams.len();
+        while open > 0 {
+            let (mut index, mut flags, mut sample) = (0u32, 0u32, None);
+            reader.ReadSample(MF_SOURCE_READER_ANY_STREAM.0 as u32, 0, Some(&mut index), Some(&mut flags), None, Some(&mut sample))?;
+            let Some((_, frames)) = streams.iter_mut().find(|(s, _)| *s == index) else { continue };
+            if let Some(s) = sample {
+                frames.push(hash(&crate::encoder::sample_bytes(&s)?));
+            }
+            if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 | MF_SOURCE_READERF_ERROR.0) as u32 != 0 {
+                open -= 1;
+            }
+        }
+        let tracks = (|| -> Option<Vec<Vec<u64>>> {
+            let file = std::fs::File::open(path).ok()?;
+            let size = file.metadata().ok()?.len();
+            let mut mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size).ok()?;
+            let mut ids: Vec<u32> = mp4.tracks().iter().filter(|(_, t)| t.track_type().ok() == Some(mp4::TrackType::Audio)).map(|(id, _)| *id).collect();
+            ids.sort_unstable();
+            ids.into_iter().map(|id| (1..=mp4.tracks()[&id].sample_count()).map(|s| Some(hash(&mp4.read_sample(id, s).ok()??.bytes))).collect()).collect()
+        })();
+        // The two sides may differ in their last frames: compare the frames both have.
+        let same = |a: &[u64], b: &[u64]| {
+            let n = a.len().min(b.len());
+            n > 0 && a[..n] == b[..n]
+        };
+        let mut order = Vec::new();
+        for t in tracks.iter().flatten() {
+            match streams.iter().find(|(s, f)| !order.contains(s) && same(f, t)) {
+                Some((s, _)) => order.push(*s),
+                None => break,
+            }
+        }
+        if order.len() == streams.len() {
+            return Ok(order);
+        }
+        crate::log::log(format!("could not match the audio tracks of {}; assuming reversed order", path.display()));
+        Ok(streams.iter().rev().map(|s| s.0).collect())
     }
 }
 

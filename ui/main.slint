@@ -2,9 +2,10 @@ import { Theme, Icons, Icon, Card, CardTitle, Button, IconButton, Switch, Dropdo
 import { ClipData, ClipRow, ClipActions, ClipGrid } from "clips.slint";
 import { PlayerPage, PlayerTrack, Detail } from "player.slint";
 import { StoragePage, ProviderDialog, GameUsage, ProviderRow, UploadRow, ProviderForm } from "storage.slint";
+import { ShareDialog, ShareInfo } from "share.slint";
 import { ScrollView, ListView, LineEdit, AboutSlint, Palette } from "std-widgets.slint";
 
-export { Theme, Palette, ClipActions, PlayerTrack, Detail, GameUsage, ProviderRow, UploadRow, ProviderForm }
+export { Theme, Palette, ClipActions, PlayerTrack, Detail, GameUsage, ProviderRow, UploadRow, ProviderForm, ShareInfo }
 
 export struct Stats {
     clips: string,
@@ -45,6 +46,11 @@ export struct UiSettings {
     light: bool,
     accent: int,
     animations: bool,
+    share-preset: int,
+    share-mode: int,
+    share-auto: bool,
+    share-defer: bool,
+    share-keep: int,
 }
 
 component NavItem inherits Rectangle {
@@ -265,6 +271,15 @@ export component MainWindow inherits Window {
     in-out property <bool> player-theater;
     in-out property <float> trim-start: -1;
     in-out property <float> trim-end: -1;
+    // Compress & Share dialog
+    in-out property <bool> share-open;
+    in property <ShareInfo> share;
+    in property <[string]> share-presets;
+    in-out property <int> share-preset;
+    in-out property <string> share-custom-mb;
+    in-out property <int> share-mode;
+    in-out property <bool> share-defer;
+    in property <[string]> share-keep-options: ["1 day", "3 days", "7 days", "30 days"];
 
     callback quick-clip();
     callback pause-toggled();
@@ -300,6 +315,11 @@ export component MainWindow inherits Window {
     callback player-show-in-folder();
     callback player-delete();
     callback player-upload();
+    callback player-share();
+    callback share-changed();
+    callback share-start(bool);
+    callback share-cancel();
+    callback share-closed();
     callback storage-shown();
     callback add-provider(bool);
     callback edit-provider(string);
@@ -626,6 +646,37 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             padding: 18px;
                             spacing: 10px;
+                            CardTitle { text: "Sharing"; icon: Icons.share; }
+                            Text { text: "Compress & Share makes a copy that fits an upload limit and copies the file, ready to paste into Discord with Ctrl+V. Your clips are never changed."; color: Theme.faint; font-size: 12px; wrap: word-wrap; }
+                            SettingRow {
+                                label: "Default size";
+                                Dropdown { width: 210px; label: "Default size"; options: root.share-presets; current-index: root.settings.share-preset; selected(i) => { root.settings.share-preset = i; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Default mode";
+                                Dropdown { width: 210px; label: "Default mode"; options: ["Fast", "Balanced", "Maximum Quality"]; current-index: root.settings.share-mode; selected(i) => { root.settings.share-mode = i; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Prepare new clips for Discord";
+                                hint: "Compresses every saved clip in the background, so sharing it is instant.";
+                                Switch { y: (parent.height - self.height) / 2; label: "Prepare new clips for Discord"; checked: root.settings.share-auto; toggled(on) => { root.settings.share-auto = on; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Wait while gaming";
+                                hint: "Automatic compression waits until no game is being recorded.";
+                                Switch { y: (parent.height - self.height) / 2; label: "Wait while gaming"; checked: root.settings.share-defer; toggled(on) => { root.settings.share-defer = on; root.settings-changed(); } }
+                            }
+                            SettingRow {
+                                label: "Keep compressed copies";
+                                hint: "After they were last shared. Copies are kept outside your clips folder.";
+                                Dropdown { width: 160px; label: "Keep compressed copies"; options: root.share-keep-options; current-index: root.settings.share-keep; selected(i) => { root.settings.share-keep = i; root.settings-changed(); } }
+                            }
+                        }
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding: 18px;
+                            spacing: 10px;
                             CardTitle { text: "Appearance"; icon: Icons.palette; }
                             SettingRow {
                                 label: "Theme";
@@ -857,6 +908,7 @@ export component MainWindow inherits Window {
         if root.page == 5: PageTransition {
             background: Theme.bg;
             PlayerPage {
+                covered: root.share-open;
                 frame: root.player-frame;
                 strip: root.player-strip;
                 title: root.player-title;
@@ -883,6 +935,7 @@ export component MainWindow inherits Window {
                 show-in-folder => { root.player-show-in-folder(); }
                 delete => { root.player-delete(); }
                 upload => { root.player-upload(); }
+                share => { root.player-share(); }
             }
         }
     }
@@ -904,6 +957,19 @@ export component MainWindow inherits Window {
         animate y, opacity { duration: Theme.slow; easing: ease-out; }
         Timer { interval: 1ms; running: !parent.shown; triggered => { parent.shown = true; } }
         toast-text := Text { text: root.toast; color: Theme.text; font-size: 13px; overflow: elide; width: parent.width - 36px; horizontal-alignment: center; }
+    }
+
+    if root.share-open: ShareDialog {
+        info: root.share;
+        presets: root.share-presets;
+        preset <=> root.share-preset;
+        custom-mb <=> root.share-custom-mb;
+        mode <=> root.share-mode;
+        defer <=> root.share-defer;
+        changed => { root.share-changed(); }
+        start(copy) => { root.share-start(copy); }
+        cancel => { root.share-cancel(); }
+        close => { root.share-open = false; root.share-closed(); }
     }
 
     if root.provider-dialog: ProviderDialog {

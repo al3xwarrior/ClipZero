@@ -238,6 +238,7 @@ export component PlayerPage inherits FocusScope {
     callback show-in-folder();
     callback delete();
     callback upload();
+    callback share();
 
     property <float> span: max(duration, position, 0.001);
     property <float> lo: trim-start < 0 ? 0 : trim-start;
@@ -245,6 +246,9 @@ export component PlayerPage inherits FocusScope {
     property <bool> tracks-edited;
     // A newly opened clip starts unedited.
     changed tracks => { tracks-edited = false; }
+    // A dialog over the editor took the keyboard: take it back when it closes.
+    in property <bool> covered;
+    changed covered => { if (!self.covered) { self.focus(); } }
     property <bool> valid: hi - lo >= 0.5 && !saving;
 
     function set-start(t: float) {
@@ -310,6 +314,7 @@ export component PlayerPage inherits FocusScope {
                 PopupPanel {
                     VerticalLayout {
                         padding: 4px;
+                        MenuItem { text: "Compress & Share"; icon: Icons.share; clicked => { root.share(); menu.close(); } }
                         MenuItem { text: "Open in default player"; icon: Icons.open; clicked => { root.open-external(); menu.close(); } }
                         MenuItem { text: "Show in folder"; icon: Icons.folder; clicked => { root.show-in-folder(); menu.close(); } }
                         MenuItem { text: "Move to Recycle Bin"; icon: Icons.trash; danger: true; clicked => { root.delete(); menu.close(); } }
@@ -460,6 +465,14 @@ export component PlayerPage inherits FocusScope {
                         text: "Save Copy";
                         enabled: root.valid;
                         clicked => { root.save-trim(root.lo, root.hi, false); }
+                    }
+                    Button {
+                        horizontal-stretch: 1;
+                        height: 40px;
+                        icon: Icons.share;
+                        text: "Share";
+                        enabled: root.valid;
+                        clicked => { root.share(); }
                     }
                     Button {
                         horizontal-stretch: 1;

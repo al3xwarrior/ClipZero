@@ -1,0 +1,185 @@
+// Compress & Share: makes a copy that fits an upload limit and puts it on the clipboard.
+import { Theme, Icons, Icon, IconButton, Button, Switch, Dropdown, SettingRow } from "widgets.slint";
+import { LineEdit } from "std-widgets.slint";
+
+export struct ShareInfo {
+    thumb: image,
+    title: string,
+    // "0:30 · 1920 × 1080 · 48.2 MB"
+    info: string,
+    // "≈ 18.7 MB · 1280 × 720 · 60 fps"
+    estimate: string,
+    // 0 ready, 1 waiting for the game to close, 2 compressing, 3 done, 4 failed
+    state: int,
+    progress: float,
+    status: string,
+    // Done: the actual size, and whether it fits the chosen limit.
+    result-size: string,
+    fits: bool,
+    // "Discord Ready", or "Fits 100 MB" for a custom size above Discord's limits.
+    badge: string,
+    // A game is being recorded right now.
+    gaming: bool,
+}
+
+export component ShareDialog inherits Rectangle {
+    in property <ShareInfo> info;
+    in property <[string]> presets;
+    in-out property <int> preset;
+    in-out property <string> custom-mb;
+    in-out property <int> mode;
+    in-out property <bool> defer;
+    // Preset, mode or size changed: update the estimate.
+    callback changed();
+    // copy: put the file on the clipboard; otherwise save it somewhere.
+    callback start(bool);
+    callback cancel();
+    callback close();
+    property <bool> busy: info.state == 1 || info.state == 2;
+    property <[string]> mode-hints: [
+        "Hardware encoder at full speed. Done in seconds.",
+        "Good quality, still fast. Recommended.",
+        "Best picture for the size. Slower, may take two passes.",
+    ];
+
+    background: #000000a0;
+    TouchArea { }  // blocks clicks to the page behind
+    // Takes the keyboard while open, so Esc closes this and never reaches the page behind.
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.close(); return accept; }
+            reject
+        }
+        panel := Rectangle {
+            width: min(540px, root.width - 40px);
+            height: min(box.preferred-height, root.height - 40px);
+            border-radius: 12px;
+            background: Theme.popup;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: Theme.shadow;
+            // Grows in when opened.
+            property <bool> shown;
+            opacity: shown ? 1 : 0;
+            transform-scale: shown ? 100% : 96%;
+            animate opacity, transform-scale { duration: Theme.fast; easing: ease-out; }
+            Timer { interval: 1ms; running: !parent.shown; triggered => { parent.shown = true; } }
+            box := VerticalLayout {
+                padding: 22px;
+                spacing: 14px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Icon { y: (parent.height - self.height) / 2; d: Icons.share; width: 18px; height: 18px; color: Theme.accent-text; }
+                    Text { text: "Compress & Share"; color: Theme.text; font-size: 17px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                    IconButton { icon: Icons.close; label: "Close"; clicked => { root.close(); } }
+                }
+                // The clip
+                HorizontalLayout {
+                    spacing: 14px;
+                    Rectangle {
+                        width: 160px;
+                        height: 90px;
+                        border-radius: 8px;
+                        clip: true;
+                        background: #0c0c0c;
+                        Image { width: 100%; height: 100%; source: root.info.thumb; image-fit: cover; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        Text { text: root.info.title; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+                        Text { text: root.info.info; color: Theme.muted; font-size: 12.5px; overflow: elide; }
+                        Text { text: root.info.estimate; color: Theme.accent-text; font-size: 12.5px; font-weight: 600; wrap: word-wrap; }
+                    }
+                }
+                SettingRow {
+                    label: "Target size";
+                    hint: "Chat apps refuse files above their limit.";
+                    Dropdown {
+                        width: 210px;
+                        label: "Target size";
+                        enabled: !root.busy;
+                        options: root.presets;
+                        current-index: root.preset;
+                        selected(i) => { root.preset = i; root.changed(); }
+                    }
+                }
+                if root.preset == root.presets.length - 1: SettingRow {
+                    label: "Custom size (MB)";
+                    LineEdit {
+                        width: 110px;
+                        enabled: !root.busy;
+                        text: root.custom-mb;
+                        input-type: decimal;
+                        accessible-label: "Custom size in megabytes";
+                        edited(t) => { root.custom-mb = t; root.changed(); }
+                    }
+                }
+                SettingRow {
+                    label: "Mode";
+                    hint: root.mode-hints[root.mode];
+                    Dropdown {
+                        width: 210px;
+                        label: "Compression mode";
+                        enabled: !root.busy;
+                        options: ["Fast", "Balanced", "Maximum Quality"];
+                        current-index: root.mode;
+                        selected(i) => { root.mode = i; root.changed(); }
+                    }
+                }
+                if root.info.gaming && root.info.state == 0: SettingRow {
+                    label: "Wait until I stop playing";
+                    hint: "Keeps your game and its recording smooth.";
+                    Switch { y: (parent.height - self.height) / 2; label: "Wait until I stop playing"; checked: root.defer; toggled(on) => { root.defer = on; } }
+                }
+                // Progress, result or error
+                if root.busy: VerticalLayout {
+                    spacing: 6px;
+                    Rectangle {
+                        height: 8px;
+                        border-radius: 4px;
+                        background: Theme.track;
+                        Rectangle {
+                            x: 0;
+                            width: parent.width * max(0.02, root.info.progress);
+                            border-radius: 4px;
+                            background: Theme.accent;
+                            animate width { duration: Theme.fast; }
+                        }
+                    }
+                    Text { text: root.info.status; color: Theme.muted; font-size: 12.5px; }
+                }
+                if root.info.state == 3: HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: root.info.result-size; color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                    if root.info.fits: Rectangle {
+                        width: badge.preferred-width + 16px;
+                        height: 24px;
+                        border-radius: 12px;
+                        background: Theme.ok.with-alpha(0.16);
+                        badge := HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 5px;
+                            Icon { y: (parent.height - self.height) / 2; d: Icons.check; width: 12px; height: 12px; color: Theme.ok; }
+                            Text { text: root.info.badge; color: Theme.ok; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                        }
+                    }
+                    Text { text: root.info.status; color: Theme.muted; font-size: 12.5px; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; }
+                }
+                if root.info.state == 4: Text { text: root.info.status; color: Theme.danger; font-size: 12.5px; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    if root.busy: Button { text: "Cancel"; clicked => { root.cancel(); } }
+                    if !root.busy: Button { text: "Compress & Save"; icon: Icons.download; clicked => { root.start(false); } }
+                    if !root.busy: Button { text: "Compress & Copy"; icon: Icons.share; primary: true; clicked => { root.start(true); } }
+                }
+            }
+        }
+    }
+}

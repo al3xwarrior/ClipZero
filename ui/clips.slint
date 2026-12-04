@@ -24,6 +24,8 @@ export global ClipActions {
     callback show-in-folder(string);
     // To every enabled cloud provider.
     callback upload(string);
+    // Opens the Compress & Share dialog.
+    callback share(string);
     callback rename(string, string);
     callback delete(string);
 }
@@ -116,6 +118,13 @@ export component ClipCard inherits Rectangle {
             Text { text: root.data.title; color: Theme.text; font-size: 13.5px; font-weight: 600; overflow: elide; }
             Text { text: root.data.subtitle; color: Theme.muted; font-size: 12px; overflow: elide; }
         }
+        IconButton {
+            y: (parent.height - self.height) / 2;
+            icon: Icons.share;
+            size: 16px;
+            label: "Compress & Share";
+            clicked => { ClipActions.share(root.data.path); }
+        }
         more := IconButton {
             y: (parent.height - self.height) / 2;
             icon: Icons.more;
@@ -132,6 +141,7 @@ export component ClipCard inherits Rectangle {
                 padding: 4px;
                 MenuItem { text: "Play"; icon: Icons.play; clicked => { ClipActions.play(root.data.path); menu.close(); } }
                 MenuItem { text: "Open in default player"; icon: Icons.open; clicked => { ClipActions.open(root.data.path); menu.close(); } }
+                MenuItem { text: "Compress & Share"; icon: Icons.share; clicked => { ClipActions.share(root.data.path); menu.close(); } }
                 MenuItem { text: "Upload"; icon: Icons.upload; clicked => { ClipActions.upload(root.data.path); menu.close(); } }
                 MenuItem { text: "Show in folder"; icon: Icons.folder; clicked => { ClipActions.show-in-folder(root.data.path); menu.close(); } }
                 MenuItem { text: "Rename…"; icon: Icons.pencil; clicked => { root.request-rename(root.data); menu.close(); } }

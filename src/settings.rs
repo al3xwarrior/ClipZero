@@ -106,6 +106,17 @@ pub struct Settings {
     pub animations: bool,
     /// Where each game's executable was last seen (game name → .exe), for its icon.
     pub game_paths: BTreeMap<String, PathBuf>,
+    /// Compress & Share: index into [`crate::share::PRESETS`], or `share::CUSTOM`.
+    pub share_preset: u32,
+    /// Size for the Custom preset, in MB.
+    pub share_custom_mb: f64,
+    pub share_mode: crate::share::Mode,
+    /// Compress every new clip with the default preset, so sharing it is instant.
+    pub share_auto: bool,
+    /// Hold automatic compression while a game is being recorded.
+    pub share_defer: bool,
+    /// Days a compressed copy is kept after it was last shared.
+    pub share_keep_days: u32,
 }
 
 impl Default for Settings {
@@ -139,6 +150,12 @@ impl Default for Settings {
             accent: 0,
             animations: true,
             game_paths: BTreeMap::new(),
+            share_preset: 0,
+            share_custom_mb: 25.0,
+            share_mode: crate::share::Mode::Balanced,
+            share_auto: false,
+            share_defer: true,
+            share_keep_days: 7,
         }
     }
 }

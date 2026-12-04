@@ -145,7 +145,7 @@ struct SavedClip {
 }
 
 pub(crate) struct App {
-    hwnd: HWND,
+    pub(crate) hwnd: HWND,
     pub(crate) settings: Settings,
     detector: Detector,
     rec: Option<Recording>,
@@ -166,6 +166,10 @@ pub(crate) struct App {
     pub(crate) uploads: Uploads,
     /// The upload queue as last reported, for the window.
     pub(crate) jobs: Vec<uploads::Job>,
+    /// Compress & Share: the worker, and what to do with each manual job's result.
+    pub(crate) sharer: crate::share::Sharer,
+    pub(crate) share_actions: HashMap<u64, crate::ui::ShareAction>,
+    pub(crate) next_share: u64,
     /// Space used per provider id, measured when the Storage page opens.
     pub(crate) usage: HashMap<String, Result<u64, String>>,
     pub(crate) upload_waiting: bool,
@@ -253,7 +257,13 @@ unsafe fn create_app() -> windows::core::Result<()> {
         let uploads = Uploads::spawn(app_dir().join("uploads.db"), settings.clone(), |u| {
             let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.on_upload(u)));
         });
+        let sharer = crate::share::Sharer::spawn(crate::share::cache_dir(), Duration::from_secs(settings.share_keep_days as u64 * 86_400), |e| {
+            let _ = slint::invoke_from_event_loop(move || with_app(move |a| a.on_share(e)));
+        });
         let mut app = App {
+            sharer,
+            share_actions: HashMap::new(),
+            next_share: 0,
             hwnd,
             detector: Detector::new(&settings),
             settings,
@@ -469,6 +479,7 @@ impl App {
             self.notify("Could not save settings", &e.to_string(), true);
         }
         self.detector = Detector::new(&self.settings);
+        self.sharer.set_retention(Duration::from_secs(self.settings.share_keep_days as u64 * 86_400));
         self.uploads.send(uploads::Command::Settings(Box::new(self.settings.clone())));
         self.apply_settings();
         if let Some(ui) = &mut self.ui {
@@ -487,6 +498,11 @@ impl App {
         if self.rec.is_none() {
             self.on_foreground(unsafe { GetForegroundWindow() });
         }
+    }
+
+    /// A game is being recorded.
+    pub(crate) fn gaming(&self) -> bool {
+        self.rec.is_some()
     }
 
     pub(crate) fn update_settings(&mut self, f: impl FnOnce(&mut Settings)) {
@@ -600,6 +616,7 @@ impl App {
             }
         }
         self.rec = Some(Recording { session, game, pid, hwnd: hwnd.0 as isize, process, wait, id, started: Instant::now() });
+        self.sharer.set_gaming(true);
         self.problem = None;
         self.notify(&format!("Recording {}", self.rec.as_ref().unwrap().game.name), &body, false);
         self.update_tooltip();
@@ -613,6 +630,7 @@ impl App {
                 let _ = CloseHandle(r.process);
             }
             r.session.stop();
+            self.sharer.set_gaming(false);
             log(format!("stopped recording {} ({reason})", r.game.name));
         }
         self.update_tooltip();
@@ -691,6 +709,9 @@ impl App {
                 let body = format!("{} · {:.0} s · {:.1} MB\nClick to show in folder.", c.game, c.seconds, c.bytes as f64 / 1048576.0);
                 if self.settings.auto_upload {
                     self.upload(&c.path);
+                }
+                if self.settings.share_auto {
+                    self.prepare_share(&c.path);
                 }
                 self.last_clip = Some(c.path);
                 self.notify("Clip saved", &body, false);
@@ -935,7 +956,7 @@ impl App {
 
     /// Shows a Windows notification from the tray icon. Errors are shown even
     /// when notifications are turned off.
-    fn notify(&self, title: &str, text: &str, important: bool) {
+    pub(crate) fn notify(&self, title: &str, text: &str, important: bool) {
         if !self.settings.notifications && !important {
             return;
         }

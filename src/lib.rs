@@ -25,6 +25,7 @@ pub mod player;
 pub mod replay;
 pub mod session;
 pub mod settings;
+pub mod share;
 pub mod trim;
 pub mod ui;
 pub mod update;

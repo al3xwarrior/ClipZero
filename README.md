@@ -55,11 +55,17 @@ The window has five pages:
   set start/end marks (or press I and O) to *Save trimmed copy*. Trimming copies
   the selection without re-encoding, starting at the keyframe at or before the
   start mark (at most 1 s earlier); the original is kept.
+  *Compress & Share* (on each clip, in its ⋮ menu and in the player) makes a
+  copy that fits an upload limit (Discord Free 19.5 MB, Nitro Basic 49.5 MB,
+  Lightweight 9.5 MB or a custom size), using the trim marks and the audio
+  tracks that are on, and copies the file so Ctrl+V pastes it into Discord.
+  Copies live in `%LOCALAPPDATA%\ClipZero\Shared`; the clip itself is never changed.
 - **Games**: the games ClipZero records. Turn any of them off, or *Add game…*
   to pick any `.exe`.
 - **Settings**: resolution, frame rate, clip length, bitrate, encoder, capture
   mode, audio tracks and devices, the Quick Clip hotkey, startup, notifications,
-  clips folder.
+  clips folder, and Sharing (default size and mode, preparing new clips
+  in the background, waiting while gaming, how long compressed copies are kept).
 - **Storage**: space used by clips, per game, and free space on the drive;
   your storage providers, the upload queue and upload settings (see below).
 

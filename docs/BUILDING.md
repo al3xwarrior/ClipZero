@@ -71,7 +71,7 @@ Notes:
 cargo test
 ```
 
-Four integration tests are skipped by default because they need real clips or hardware. [DEVELOPMENT.md](../DEVELOPMENT.md) explains how to run them.
+Five integration tests are skipped by default because they need real clips or hardware. [DEVELOPMENT.md](../DEVELOPMENT.md) explains how to run them.
 
 ## 2. Build the installer
 

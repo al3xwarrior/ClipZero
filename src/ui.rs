@@ -26,6 +26,7 @@ use crate::{
         uploads::{self, Job, State, provider_name},
     },
     player::{self, Player},
+    share,
     settings::{Provider, ProviderKind},
 };
 use windows::{
@@ -42,7 +43,7 @@ use windows::{
         },
         UI::{
             Shell::{
-                Common::COMDLG_FILTERSPEC, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName,
+                Common::COMDLG_FILTERSPEC, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName,
                 SIGDN_FILESYSPATH, SIIGBF, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY, ShellExecuteW,
             },
             WindowsAndMessaging::{SW_SHOWNORMAL, SetForegroundWindow},
@@ -56,6 +57,7 @@ use crate::{
     audio, encoder,
     games::{self, Game},
     library::{ClipInfo, Command, Library, Update},
+    log,
     settings::{CaptureMode, Settings, app_dir},
 };
 
@@ -94,6 +96,8 @@ pub struct Ui {
     /// Set to stop a Google sign-in that is waiting for the browser.
     sign_in_cancel: Arc<AtomicBool>,
     light: bool,
+    /// The clip in the Compress & Share dialog, while it is open.
+    share: Option<ShareCtx>,
 }
 
 impl Ui {
@@ -176,6 +180,23 @@ impl Ui {
         actions.on_show_in_folder(|path| crate::app::open_in_explorer(Path::new(path.as_str()), true));
         actions.on_rename(|path, name| with_ui(move |ui| ui.library.send(Command::Rename(path.as_str().into(), name.into()))));
         actions.on_delete(|path| with_ui(move |ui| ui.library.send(Command::Delete(path.as_str().into()))));
+        actions.on_share(|path| with_app(move |a| a.open_share(PathBuf::from(path.as_str()), 0.0, 0.0, Vec::new())));
+        window.on_player_share(|| {
+            with_app(|a| {
+                let Some(ui) = &a.ui else { return };
+                let w = &ui.window;
+                // The editor's selection (-1: handle not moved) and audio tracks.
+                let (start, end) = (w.get_trim_start().max(0.0) as f64, w.get_trim_end() as f64);
+                let tracks = w.get_player_tracks().iter().map(|t| t.on).collect();
+                let path = ui.player_path.clone();
+                ui.send_player(player::Command::Pause);
+                a.open_share(path, start, end.max(0.0), tracks);
+            })
+        });
+        window.on_share_changed(|| with_app(|a| a.share_estimate()));
+        window.on_share_start(|copy| with_app(move |a| a.share_start(copy)));
+        window.on_share_cancel(|| with_app(|a| a.share_cancel()));
+        window.on_share_closed(|| with_ui(|ui| ui.share = None));
 
         window.on_player_stopped(|| with_ui(|ui| ui.stop_player()));
         window.on_player_toggle(|| {
@@ -360,6 +381,7 @@ impl Ui {
             player_gen: 0,
             sign_in_cancel: Arc::new(AtomicBool::new(false)),
             light: false,
+            share: None,
         };
         ui.load_settings(settings);
         ui.sync();
@@ -834,6 +856,7 @@ impl Ui {
             }),
             system_device: device_choice(&outputs, &s.system_audio_device),
             microphone_device: device_choice(&inputs, &s.microphone_device),
+            share_keep: Choice::new(vec![1, 3, 7, 30], &s.share_keep_days, |d| if *d == 1 { "1 day".into() } else { format!("{d} days") }),
         };
         let c = &self.choices;
         let w = &self.window;
@@ -845,6 +868,9 @@ impl Ui {
         w.set_capture_options(c.capture.model());
         w.set_output_devices(c.system_device.model());
         w.set_input_devices(c.microphone_device.model());
+        w.set_share_keep_options(c.share_keep.model());
+        let presets: Vec<SharedString> = share::PRESETS.iter().map(|(n, b)| format!("{n} ({:.1} MB)", *b as f64 / share::MB).into()).chain(["Custom".into()]).collect();
+        w.set_share_presets(ModelRc::new(VecModel::from(presets)));
         w.set_settings(UiSettings {
             resolution: c.resolution.index(&s.height),
             fps: c.fps.index(&s.fps),
@@ -868,6 +894,11 @@ impl Ui {
             light: s.light_mode,
             accent: s.accent as i32,
             animations: s.animations,
+            share_preset: s.share_preset.min(share::CUSTOM as u32) as i32,
+            share_mode: share::Mode::ALL.iter().position(|m| *m == s.share_mode).unwrap_or(1) as i32,
+            share_auto: s.share_auto,
+            share_defer: s.share_defer,
+            share_keep: c.share_keep.index(&s.share_keep_days),
         });
         let theme = w.global::<Theme>();
         theme.set_light(s.light_mode);
@@ -930,6 +961,11 @@ impl Ui {
             light_mode: u.light,
             accent: u.accent.max(0) as u32,
             animations: u.animations,
+            share_preset: u.share_preset.clamp(0, share::CUSTOM as i32) as u32,
+            share_mode: share::Mode::ALL[u.share_mode.clamp(0, 2) as usize],
+            share_auto: u.share_auto,
+            share_defer: u.share_defer,
+            share_keep_days: c.share_keep.value(u.share_keep).unwrap_or(base.share_keep_days),
             ..base.clone()
         }
     }
@@ -972,6 +1008,7 @@ struct Choices {
     capture: Choice<CaptureMode>,
     system_device: Choice<Option<String>>,
     microphone_device: Choice<Option<String>>,
+    share_keep: Choice<u32>,
 }
 
 /// Clips laid out in rows of `columns` cards. Only the rows on screen are built
@@ -1215,6 +1252,262 @@ impl crate::app::App {
             ui.toast("Add a storage provider on the Storage page first");
         }
     }
+}
+
+/// The clip in the Compress & Share dialog.
+pub(crate) struct ShareCtx {
+    path: PathBuf,
+    start: f64,
+    end: f64,
+    tracks: Vec<bool>,
+    probe: share::Probe,
+    /// The job running for the dialog.
+    job: Option<u64>,
+}
+
+/// What to do with a manual job's result.
+pub(crate) struct ShareAction {
+    copy: bool,
+    save_to: Option<PathBuf>,
+}
+
+/// Sizes as chat apps count them (1 MB = 1,000,000 bytes), matching the presets.
+fn mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / share::MB)
+}
+
+impl crate::app::App {
+    /// Opens the Compress & Share dialog for `path`, or for the part `start..end` of it with the
+    /// audio `tracks` chosen in the editor (`end` <= 0: the whole clip).
+    pub(crate) fn open_share(&mut self, path: PathBuf, start: f64, end: f64, tracks: Vec<bool>) {
+        let Some(ui) = &mut self.ui else { return };
+        let probe = match share::probe(&path) {
+            Ok(p) => p,
+            Err(e) => return ui.toast(&format!("Can't share this clip: {e}")),
+        };
+        let s = &self.settings;
+        let w = &ui.window;
+        w.set_share_preset(s.share_preset.min(share::CUSTOM as u32) as i32);
+        w.set_share_custom_mb(format!("{}", s.share_custom_mb).into());
+        w.set_share_mode(share::Mode::ALL.iter().position(|m| *m == s.share_mode).unwrap_or(1) as i32);
+        w.set_share_defer(s.share_defer);
+        let length = if end > 0.0 { end.min(probe.duration) - start } else { probe.duration };
+        let part = if length < probe.duration - 0.05 { format!(" of {}", clock(probe.duration.round() as u64)) } else { String::new() };
+        let title = ui.all.iter().find(|c| c.path == path).map_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), title);
+        w.set_share(ShareInfo {
+            thumb: ui.thumbs.get(&path),
+            title: title.into(),
+            info: format!("{}{part} · {} × {} · {}", clock(length.round() as u64), probe.width, probe.height, mb(probe.size)).into(),
+            ..Default::default()
+        });
+        ui.share = Some(ShareCtx { path, start, end, tracks, probe, job: None });
+        self.share_estimate();
+        if let Some(ui) = &self.ui {
+            ui.window.set_share_open(true);
+        }
+    }
+
+    /// The request the dialog describes, or why there is none.
+    fn share_request(&self) -> Option<Result<share::Request, String>> {
+        let ui = self.ui.as_ref()?;
+        let ctx = ui.share.as_ref()?;
+        let w = &ui.window;
+        let preset = w.get_share_preset().max(0) as usize;
+        let custom: f64 = w.get_share_custom_mb().trim().replace(',', ".").parse().unwrap_or(0.0);
+        if preset == share::CUSTOM && !(1.0..=4000.0).contains(&custom) {
+            return Some(Err("Enter a size between 1 and 4000 MB.".into()));
+        }
+        Some(Ok(share::Request {
+            src: ctx.path.clone(),
+            start: ctx.start,
+            end: ctx.end,
+            tracks: ctx.tracks.clone(),
+            target: share::preset_bytes(preset, custom),
+            mode: share::Mode::ALL[(w.get_share_mode().clamp(0, 2)) as usize],
+        }))
+    }
+
+    /// Updates the dialog's size estimate after a change; a finished result is cleared.
+    pub(crate) fn share_estimate(&mut self) {
+        let gaming = self.gaming();
+        let Some(request) = self.share_request() else { return };
+        let Some(ui) = &self.ui else { return };
+        let Some(ctx) = &ui.share else { return };
+        let mut info = ui.window.get_share();
+        if info.state == 1 || info.state == 2 {
+            return;
+        }
+        info.estimate = match request.and_then(|r| share::strategy(&ctx.probe, &r).map(|s| (s.estimate(&ctx.probe, &r), s))) {
+            Ok((bytes, share::Strategy::Original)) => format!("Already fits: shared as it is ({})", mb(bytes)),
+            Ok((bytes, share::Strategy::Remux)) => format!("≈ {} · no re-encoding needed", mb(bytes)),
+            Ok((bytes, share::Strategy::Encode(p))) => format!("≈ {} · {} × {} · {} fps", mb(bytes), p.width, p.height, p.fps),
+            Err(e) => e,
+        }
+        .into();
+        info.state = 0;
+        info.status = "".into();
+        info.gaming = gaming;
+        ui.window.set_share(info);
+    }
+
+    /// "Compress & Copy" (`copy`) or "Compress & Save" (asks where first).
+    pub(crate) fn share_start(&mut self, copy: bool) {
+        let Some(request) = self.share_request() else { return };
+        let request = match request {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(ui) = &self.ui {
+                    let mut info = ui.window.get_share();
+                    (info.state, info.status) = (4, e.into());
+                    ui.window.set_share(info);
+                }
+                return;
+            }
+        };
+        // Remembers a custom size for next time.
+        if request.target != share::preset_bytes(0, 0.0) && self.ui.as_ref().is_some_and(|ui| ui.window.get_share_preset() as usize == share::CUSTOM) {
+            let custom = request.target as f64 / share::MB;
+            self.update_settings(|s| s.share_custom_mb = custom);
+        }
+        if copy {
+            return self.share_run(request, ShareAction { copy: true, save_to: None });
+        }
+        let Some(ui) = &self.ui else { return };
+        let owner = hwnd(&ui.window).map_or(0, |h| h.0 as isize);
+        let stem = request.src.file_stem().unwrap_or_default().to_string_lossy();
+        save_path(owner, &format!("{stem} (shared).mp4"), move |dest| {
+            with_app(move |a| a.share_run(request, ShareAction { copy: false, save_to: Some(dest) }));
+        });
+    }
+
+    fn share_run(&mut self, request: share::Request, action: ShareAction) {
+        let defer = self.gaming() && self.ui.as_ref().is_some_and(|ui| ui.window.get_share_defer());
+        self.next_share += 1;
+        let id = self.next_share;
+        self.share_actions.insert(id, action);
+        self.sharer.start(share::Job { id, request, defer, auto: false });
+        if let Some(ui) = &mut self.ui
+            && let Some(ctx) = &mut ui.share
+        {
+            ctx.job = Some(id);
+            let mut info = ui.window.get_share();
+            (info.state, info.progress, info.status) = (2, 0.0, "Starting…".into());
+            ui.window.set_share(info);
+        }
+    }
+
+    pub(crate) fn share_cancel(&mut self) {
+        if let Some(id) = self.ui.as_ref().and_then(|ui| ui.share.as_ref()?.job) {
+            self.sharer.cancel(id);
+        }
+    }
+
+    /// Compresses a new clip in the background with the default settings, so sharing it later
+    /// comes straight from the cache.
+    pub(crate) fn prepare_share(&mut self, path: &Path) {
+        let s = &self.settings;
+        let request = share::Request::whole(path.to_path_buf(), share::preset_bytes(s.share_preset as usize, s.share_custom_mb), s.share_mode);
+        self.next_share += 1;
+        self.sharer.start(share::Job { id: self.next_share, request, defer: s.share_defer, auto: true });
+    }
+
+    pub(crate) fn on_share(&mut self, event: share::Event) {
+        // The dialog, if it is open for job `id`.
+        fn dialog(a: &crate::app::App, id: u64) -> Option<(&MainWindow, ShareInfo)> {
+            a.ui.as_ref().filter(|ui| ui.share.as_ref().and_then(|c| c.job) == Some(id)).map(|ui| (&ui.window, ui.window.get_share()))
+        }
+        match event {
+            share::Event::Waiting { id } => {
+                if let Some((w, mut info)) = dialog(self, id) {
+                    (info.state, info.progress, info.status) = (1, 0.0, "Waits until you stop playing. You can close this; the file is copied when it's ready.".into());
+                    w.set_share(info);
+                }
+            }
+            share::Event::Progress { id, fraction, pass } => {
+                if let Some((w, mut info)) = dialog(self, id) {
+                    let pct = (fraction * 100.0).round();
+                    info.status = if pass > 1 { format!("Too big, compressing again ({pass})… {pct}%") } else { format!("Compressing… {pct}%") }.into();
+                    (info.state, info.progress) = (2, fraction);
+                    w.set_share(info);
+                }
+            }
+            share::Event::Done { id, auto, request, result } => {
+                let action = self.share_actions.remove(&id);
+                if auto {
+                    if let Ok(out) = &result {
+                        log::log(format!("prepared {} for sharing: {} bytes", request.src.display(), out.bytes));
+                    }
+                    return;
+                }
+                // Does what was asked; the outcome is the dialog's status line.
+                let outcome = result.and_then(|out| {
+                    let done = match &action {
+                        Some(ShareAction { copy: true, .. }) => crate::share::copy_file(self.hwnd, &out.path).map(|_| "Copied. Paste it into Discord with Ctrl+V.".to_string()).map_err(|e| format!("Couldn't copy the file: {}", e.message())),
+                        Some(ShareAction { save_to: Some(dest), .. }) => std::fs::copy(&out.path, dest).map(|_| format!("Saved as {}.", dest.file_name().unwrap_or_default().to_string_lossy())).map_err(|e| format!("Couldn't save the file: {e}")),
+                        _ => Ok(String::new()),
+                    }?;
+                    Ok((out, done))
+                });
+                let open = dialog(self, id).is_some();
+                match outcome {
+                    Ok((out, done)) => {
+                        let discord = share::PRESETS[..2].iter().find(|p| out.bytes <= p.1);
+                        let badge = match discord {
+                            Some(_) => "Discord Ready".to_string(),
+                            None => format!("Fits {}", mb(request.target)),
+                        };
+                        if let Some((w, mut info)) = dialog(self, id) {
+                            info.state = 3;
+                            info.result_size = mb(out.bytes).into();
+                            info.fits = out.bytes <= request.target;
+                            info.badge = badge.into();
+                            info.status = format!("{done}\n{}{}", out.note, if out.cached { " · reused from earlier" } else { "" }).into();
+                            w.set_share(info);
+                        } else if action.as_ref().is_some_and(|a| a.copy) {
+                            self.notify("Ready to paste", &format!("{} ({}) is on the clipboard. Paste it into Discord with Ctrl+V.", request.src.file_stem().unwrap_or_default().to_string_lossy(), mb(out.bytes)), false);
+                        }
+                    }
+                    Err(e) if e == "cancelled" => {
+                        if let Some((w, mut info)) = dialog(self, id) {
+                            (info.state, info.status) = (0, "".into());
+                            w.set_share(info);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some((w, mut info)) = dialog(self, id) {
+                            (info.state, info.status) = (4, format!("Compression failed: {e}").into());
+                            w.set_share(info);
+                        } else if !open {
+                            self.notify("Couldn't compress the clip", &e, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A "Save as" dialog on its own thread; `done` runs on the UI thread with the chosen path.
+fn save_path(owner: isize, name: &str, done: impl FnOnce(PathBuf) + Send + 'static) {
+    let name = HSTRING::from(name);
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> windows::core::Result<PathBuf> {
+            let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("MP4 video"), pszSpec: w!("*.mp4") }])?;
+            dialog.SetDefaultExtension(w!("mp4"))?;
+            dialog.SetFileName(&name)?;
+            dialog.SetTitle(w!("Save the compressed clip"))?;
+            dialog.Show(Some(HWND(owner as _)))?;
+            let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let text = path.to_string();
+            CoTaskMemFree(Some(path.0 as _));
+            Ok(PathBuf::from(text?))
+        })();
+        if let Ok(path) = result {
+            let _ = slint::invoke_from_event_loop(move || done(path));
+        }
+    });
 }
 
 /// Puts text on the clipboard.
