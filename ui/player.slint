@@ -1,5 +1,7 @@
-// Clip player page: video, timeline with trim marks, audio tracks and clip details.
-import { Theme, Icons, Icon, Card, CardTitle, Button, IconButton, Switch } from "widgets.slint";
+// Clip editor page: video with a seek bar, a filmstrip to pick the trim range, audio tracks to
+// keep, and the clip's details.
+import { Theme, Icons, Icon, Card, CardTitle, Button, IconButton, Switch, PopupPanel } from "widgets.slint";
+import { MenuItem } from "clips.slint";
 
 export struct PlayerTrack {
     name: string,
@@ -17,55 +19,192 @@ export global Time {
         let s = max(0, floor(secs));
         return floor(s / 60) + ":" + (mod(s, 60) < 10 ? "0" : "") + mod(s, 60);
     }
+    // m:ss.t
+    public pure function precise(secs: float) -> string {
+        let tenths = max(0, round(secs * 10));
+        let s = floor(tenths / 10);
+        return floor(s / 60) + ":" + (mod(s, 60) < 10 ? "0" : "") + mod(s, 60) + "." + mod(tenths, 10);
+    }
 }
 
-component Timeline inherits Rectangle {
+component SeekBar inherits Rectangle {
     in property <float> position;
-    in property <float> duration;
-    in property <float> trim-start;
-    in property <float> trim-end;
+    in property <float> span;
     callback seek(float);
-    property <float> span: max(duration, position, 0.001);
-    property <float> lo: trim-start < 0 ? 0 : trim-start;
-    property <float> hi: trim-end < 0 ? span : trim-end;
-    property <length> bar-y: (self.height - 6px) / 2;
-    height: 28px;
+    height: 16px;
     accessible-role: slider;
-    accessible-label: "Timeline";
+    accessible-label: "Position";
     accessible-value: Time.format(position);
     accessible-value-minimum: 0;
     accessible-value-maximum: span;
     accessible-action-set-value(v) => { seek(v.to-float()); }
-    Rectangle { y: bar-y; height: 6px; border-radius: 3px; background: #2c2c2c; }
-    if trim-start >= 0 || trim-end >= 0: Rectangle {
-        x: parent.width * lo / span;
-        width: parent.width * max(0, hi - lo) / span;
-        y: bar-y - 3px;
-        height: 12px;
-        border-radius: 3px;
-        background: Theme.accent-dim;
-    }
-    Rectangle { x: 0; y: bar-y; width: parent.width * min(position, span) / span; height: 6px; border-radius: 3px; background: Theme.accent; }
-    if trim-start >= 0: Rectangle { x: parent.width * trim-start / span - 1.5px; y: 3px; width: 3px; height: parent.height - 6px; border-radius: 1px; background: Theme.text; }
-    if trim-end >= 0: Rectangle { x: parent.width * trim-end / span - 1.5px; y: 3px; width: 3px; height: parent.height - 6px; border-radius: 1px; background: Theme.text; }
+    property <length> at: self.width * clamp(position / span, 0, 1);
+    Rectangle { y: (parent.height - self.height) / 2; height: touch.has-hover ? 6px : 4px; border-radius: 3px; background: Theme.track; animate height { duration: Theme.fast; } }
+    Rectangle { x: 0; y: (parent.height - self.height) / 2; width: root.at; height: touch.has-hover ? 6px : 4px; border-radius: 3px; background: Theme.accent; animate height { duration: Theme.fast; } }
     Rectangle {
-        x: parent.width * min(position, span) / span - 7px;
-        y: (parent.height - 14px) / 2;
-        width: 14px;
-        height: 14px;
-        border-radius: 7px;
-        background: white;
+        x: root.at - self.width / 2;
+        y: (parent.height - self.height) / 2;
+        width: touch.has-hover || touch.pressed ? 14px : 12px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: #ffffff;
+        drop-shadow-blur: 4px;
+        drop-shadow-color: #00000060;
+        animate width { duration: Theme.fast; }
     }
-    TouchArea {
+    touch := TouchArea {
         mouse-cursor: pointer;
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                root.seek(clamp(self.mouse-x / self.width, 0, 1) * span);
+                root.seek(clamp(self.mouse-x / self.width, 0, 1) * root.span);
             }
         }
         moved => {
             if (self.pressed) {
-                root.seek(clamp(self.mouse-x / self.width, 0, 1) * span);
+                root.seek(clamp(self.mouse-x / self.width, 0, 1) * root.span);
+            }
+        }
+    }
+}
+
+// Frames of the clip with the kept range framed; drag either handle to trim.
+component TrimStrip inherits Rectangle {
+    in property <[image]> frames;
+    in property <float> span;
+    in property <float> lo;
+    in property <float> hi;
+    in property <float> position;
+    callback set-start(float);
+    callback set-end(float);
+    callback seek(float);
+    height: 60px;
+    property <length> lo-x: self.width * lo / span;
+    property <length> hi-x: self.width * hi / span;
+    property <length> handle: 12px;
+    // 0 none, 1 start handle, 2 end handle, 3 seeking
+    property <int> drag;
+    property <bool> near-handle: touch.has-hover && (abs(touch.mouse-x - lo-x) < 14px || abs(touch.mouse-x - hi-x) < 14px);
+    accessible-role: slider;
+    accessible-label: "Trim range " + Time.precise(lo) + " to " + Time.precise(hi);
+
+    Rectangle {
+        border-radius: 8px;
+        clip: true;
+        background: Theme.field;
+        for f[i] in root.frames: Image {
+            x: i * parent.width / root.frames.length;
+            width: parent.width / root.frames.length + 1px;
+            height: parent.height;
+            source: f;
+            image-fit: cover;
+        }
+        Rectangle { x: 0; width: root.lo-x; background: #000000a8; }
+        Rectangle { x: root.hi-x; width: parent.width - root.hi-x; background: #000000a8; }
+    }
+    // Kept range
+    Rectangle {
+        x: root.lo-x;
+        width: max(2 * root.handle, root.hi-x - root.lo-x);
+        border-width: 3px;
+        border-color: Theme.accent;
+        border-radius: 8px;
+        Rectangle {
+            x: 0;
+            width: root.handle;
+            border-top-left-radius: 8px;
+            border-bottom-left-radius: 8px;
+            background: Theme.accent;
+            Rectangle { width: 2px; height: 16px; border-radius: 1px; background: Theme.on-accent; }
+        }
+        Rectangle {
+            x: parent.width - root.handle;
+            width: root.handle;
+            border-top-right-radius: 8px;
+            border-bottom-right-radius: 8px;
+            background: Theme.accent;
+            Rectangle { width: 2px; height: 16px; border-radius: 1px; background: Theme.on-accent; }
+        }
+    }
+    // Playhead
+    Rectangle {
+        x: root.width * clamp(root.position / root.span, 0, 1) - 1px;
+        y: -3px;
+        width: 2px;
+        height: parent.height + 6px;
+        border-radius: 1px;
+        background: #ffffff;
+        drop-shadow-blur: 3px;
+        drop-shadow-color: #00000080;
+    }
+    touch := TouchArea {
+        mouse-cursor: root.near-handle || root.drag == 1 || root.drag == 2 ? MouseCursor.ew-resize : MouseCursor.pointer;
+        function time() -> float {
+            return clamp(self.mouse-x / self.width, 0, 1) * root.span;
+        }
+        function update() {
+            if (root.drag == 1) { root.set-start(min(self.time(), root.hi - 0.5)); }
+            if (root.drag == 2) { root.set-end(max(self.time(), root.lo + 0.5)); }
+            if (root.drag == 3) { root.seek(self.time()); }
+        }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                let to-lo = abs(self.mouse-x - root.lo-x);
+                let to-hi = abs(self.mouse-x - root.hi-x);
+                root.drag = to-lo < 16px && to-lo <= to-hi ? 1 : to-hi < 16px ? 2 : 3;
+                self.update();
+            }
+            if (e.kind == PointerEventKind.up) { root.drag = 0; }
+        }
+        moved => {
+            if (self.pressed) { self.update(); }
+        }
+    }
+}
+
+// A time with small up/down steppers (0.1 s; also the mouse wheel and arrow keys).
+component TimeField inherits HorizontalLayout {
+    in property <string> label;
+    in property <float> value;
+    callback step(float);
+    spacing: 8px;
+    horizontal-stretch: 1;
+    Text { text: root.label; color: Theme.muted; font-size: 13px; vertical-alignment: center; }
+    Rectangle {
+        height: 34px;
+        min-width: 96px;
+        horizontal-stretch: 1;
+        border-radius: 7px;
+        background: Theme.field;
+        border-width: 1px;
+        border-color: focus.has-focus ? Theme.accent : Theme.border;
+        animate border-color { duration: Theme.fast; }
+        accessible-role: spinbox;
+        accessible-label: root.label;
+        accessible-value: Time.precise(root.value);
+        accessible-action-increment => { root.step(0.1); }
+        accessible-action-decrement => { root.step(-0.1); }
+        focus := FocusScope {
+            key-pressed(e) => {
+                if (e.text == Key.UpArrow) { root.step(0.1); return accept; }
+                if (e.text == Key.DownArrow) { root.step(-0.1); return accept; }
+                reject
+            }
+        }
+        TouchArea {
+            clicked => { focus.focus(); }
+            scroll-event(e) => {
+                root.step(e.delta-y > 0 ? 0.1 : -0.1);
+                accept
+            }
+        }
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 2px;
+            Text { text: Time.precise(root.value); color: Theme.text; font-size: 13px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                IconButton { width: 22px; height: 14px; size: 9px; icon: Icons.up; label: "Later"; clicked => { root.step(0.1); } }
+                IconButton { width: 22px; height: 14px; size: 9px; icon: Icons.chevron; label: "Earlier"; clicked => { root.step(-0.1); } }
             }
         }
     }
@@ -73,6 +212,7 @@ component Timeline inherits Rectangle {
 
 export component PlayerPage inherits FocusScope {
     in property <image> frame;
+    in property <[image]> strip;
     in property <string> title;
     in property <string> subtitle;
     in property <bool> playing;
@@ -84,22 +224,37 @@ export component PlayerPage inherits FocusScope {
     in property <bool> saving;
     in-out property <float> trim-start: -1;
     in-out property <float> trim-end: -1;
+    in-out property <bool> muted;
+    // Video only, full screen.
+    in-out property <bool> theater;
     callback close();
     callback toggle();
     callback seek(float);
     callback track-toggled(int, bool);
-    callback save-trim(float, float);
+    callback mute-toggled(bool);
+    // (start, end, replace): replace trims the clip itself, otherwise a copy is saved.
+    callback save-trim(float, float, bool);
     callback open-external();
     callback show-in-folder();
     callback delete();
     callback upload();
 
-    property <float> span: max(duration, position);
+    property <float> span: max(duration, position, 0.001);
     property <float> lo: trim-start < 0 ? 0 : trim-start;
     property <float> hi: trim-end < 0 ? span : trim-end;
-    property <bool> trimmed: trim-start >= 0 || trim-end >= 0;
-    property <bool> can-save: trimmed && hi - lo >= 0.5 && !saving;
+    property <bool> tracks-edited;
+    // A newly opened clip starts unedited.
+    changed tracks => { tracks-edited = false; }
+    property <bool> valid: hi - lo >= 0.5 && !saving;
 
+    function set-start(t: float) {
+        trim-start = clamp(t, 0, hi - 0.5);
+        root.seek(trim-start);
+    }
+    function set-end(t: float) {
+        trim-end = clamp(t, lo + 0.5, span);
+        root.seek(trim-end);
+    }
     function mark-start() {
         trim-start = position;
         if (trim-end >= 0 && trim-end <= trim-start) { trim-end = -1; }
@@ -113,17 +268,22 @@ export component PlayerPage inherits FocusScope {
         if (e.text == " ") { root.toggle(); return accept; }
         if (e.text == Key.LeftArrow) { root.seek(max(0, position - 5)); return accept; }
         if (e.text == Key.RightArrow) { root.seek(min(span, position + 5)); return accept; }
-        if (e.text == Key.Escape) { root.close(); return accept; }
+        if (e.text == Key.Escape) {
+            if (theater) { theater = false; } else { root.close(); }
+            return accept;
+        }
+        if (e.text == "f" || e.text == "F") { theater = !theater; return accept; }
+        if (e.text == "m" || e.text == "M") { muted = !muted; root.mute-toggled(muted); return accept; }
         if (e.text == "i" || e.text == "I") { mark-start(); return accept; }
         if (e.text == "o" || e.text == "O") { mark-end(); return accept; }
         reject
     }
 
     VerticalLayout {
-        padding: 28px;
-        padding-top: 22px;
+        padding: root.theater ? 0 : 24px;
+        padding-top: root.theater ? 0 : 18px;
         spacing: 14px;
-        HorizontalLayout {
+        if !root.theater: HorizontalLayout {
             spacing: 10px;
             IconButton {
                 y: (parent.height - self.height) / 2;
@@ -133,109 +293,201 @@ export component PlayerPage inherits FocusScope {
             }
             VerticalLayout {
                 alignment: center;
-                Text { text: root.title; color: Theme.text; font-size: 20px; font-weight: 700; overflow: elide; }
+                horizontal-stretch: 1;
+                Text { text: root.title; color: Theme.text; font-size: 22px; font-weight: 700; overflow: elide; }
                 Text { text: root.subtitle; color: Theme.muted; font-size: 12.5px; overflow: elide; }
+            }
+            more := IconButton {
+                y: (parent.height - self.height) / 2;
+                icon: Icons.more;
+                label: "More actions";
+                clicked => { menu.show(); }
+            }
+            menu := PopupWindow {
+                x: more.x + more.width - 220px;
+                y: more.y + more.height + 4px;
+                width: 220px;
+                PopupPanel {
+                    VerticalLayout {
+                        padding: 4px;
+                        MenuItem { text: "Open in default player"; icon: Icons.open; clicked => { root.open-external(); menu.close(); } }
+                        MenuItem { text: "Show in folder"; icon: Icons.folder; clicked => { root.show-in-folder(); menu.close(); } }
+                        MenuItem { text: "Move to Recycle Bin"; icon: Icons.trash; danger: true; clicked => { root.delete(); menu.close(); } }
+                    }
+                }
             }
         }
         HorizontalLayout {
             spacing: 16px;
             VerticalLayout {
                 horizontal-stretch: 1;
-                spacing: 10px;
+                spacing: 12px;
+                // Video, seek bar and playback controls.
                 Rectangle {
                     vertical-stretch: 1;
-                    border-radius: Theme.radius;
-                    background: #000000;
+                    min-height: 120px;
+                    border-radius: root.theater ? 0 : Theme.radius;
+                    background: root.theater ? #000000 : Theme.card;
+                    border-width: root.theater ? 0 : 1px;
+                    border-color: Theme.border;
                     clip: true;
-                    Image { width: 100%; height: 100%; source: root.frame; image-fit: contain; }
-                    if root.error != "": Text {
-                        text: "Can't play this clip: " + root.error;
-                        color: Theme.danger;
-                        font-size: 13px;
-                        wrap: word-wrap;
-                        horizontal-alignment: center;
-                        width: parent.width - 40px;
-                    }
-                    TouchArea {
-                        clicked => { root.focus(); root.toggle(); }
-                    }
-                    if !root.playing && root.error == "": Rectangle {
-                        width: 56px;
-                        height: 56px;
-                        border-radius: 28px;
-                        background: #000000a0;
-                        Icon { d: Icons.play; filled: true; width: 28px; height: 28px; color: white; }
+                    VerticalLayout {
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: #000000;
+                            Image { width: 100%; height: 100%; source: root.frame; image-fit: contain; }
+                            if root.error != "": Text {
+                                text: "Can't play this clip: " + root.error;
+                                color: Theme.danger;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                                width: parent.width - 40px;
+                            }
+                            video-touch := TouchArea {
+                                clicked => { root.focus(); root.toggle(); }
+                                double-clicked => { root.theater = !root.theater; }
+                            }
+                            Rectangle {
+                                width: 60px;
+                                height: 60px;
+                                border-radius: 30px;
+                                background: video-touch.has-hover ? Theme.accent : #000000a0;
+                                opacity: !root.playing && root.error == "" ? 1 : 0;
+                                transform-scale: !root.playing && root.error == "" ? 100% : 70%;
+                                animate opacity, transform-scale { duration: Theme.fast; easing: ease-out; }
+                                animate background { duration: Theme.fast; }
+                                Icon { x: 22px; d: Icons.play-solid; width: 22px; height: 22px; color: video-touch.has-hover ? Theme.on-accent : #ffffff; }
+                            }
+                        }
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 6px;
+                            spacing: 2px;
+                            SeekBar {
+                                position: root.position;
+                                span: root.span;
+                                seek(t) => { root.focus(); root.seek(t); }
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                IconButton {
+                                    y: (parent.height - self.height) / 2;
+                                    icon: root.playing ? Icons.pause : Icons.play;
+                                    icon-color: Theme.text;
+                                    label: root.playing ? "Pause" : "Play";
+                                    clicked => { root.focus(); root.toggle(); }
+                                }
+                                Text {
+                                    text: Time.format(root.position) + " / " + Time.format(root.span);
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                IconButton {
+                                    y: (parent.height - self.height) / 2;
+                                    icon: root.muted ? Icons.close : Icons.speaker;
+                                    icon-color: Theme.text;
+                                    label: root.muted ? "Unmute" : "Mute";
+                                    clicked => { root.muted = !root.muted; root.mute-toggled(root.muted); root.focus(); }
+                                }
+                                IconButton {
+                                    y: (parent.height - self.height) / 2;
+                                    icon: Icons.open;
+                                    size: 15px;
+                                    icon-color: Theme.text;
+                                    label: root.theater ? "Exit full screen" : "Full screen";
+                                    clicked => { root.theater = !root.theater; root.focus(); }
+                                }
+                            }
+                        }
                     }
                 }
-                Timeline {
+                if !root.theater: TrimStrip {
+                    frames: root.strip;
+                    span: root.span;
+                    lo: root.lo;
+                    hi: root.hi;
                     position: root.position;
-                    duration: root.duration;
-                    trim-start: root.trim-start;
-                    trim-end: root.trim-end;
+                    set-start(t) => { root.focus(); root.set-start(t); }
+                    set-end(t) => { root.focus(); root.set-end(t); }
                     seek(t) => { root.focus(); root.seek(t); }
                 }
-                HorizontalLayout {
-                    spacing: 8px;
-                    IconButton {
-                        y: (parent.height - self.height) / 2;
-                        icon: root.playing ? Icons.pause : Icons.play;
-                        filled: true;
-                        label: root.playing ? "Pause" : "Play";
-                        clicked => { root.focus(); root.toggle(); }
-                    }
-                    Text {
-                        text: Time.format(root.position) + " / " + Time.format(root.span);
-                        color: Theme.muted;
-                        font-size: 13px;
-                        vertical-alignment: center;
+                if !root.theater: HorizontalLayout {
+                    spacing: 14px;
+                    TimeField { label: "Start"; value: root.lo; step(d) => { root.set-start(root.lo + d); } }
+                    TimeField { label: "Length"; value: root.hi - root.lo; step(d) => { root.set-end(root.hi + d); } }
+                    TimeField { label: "End"; value: root.hi; step(d) => { root.set-end(root.hi + d); } }
+                }
+                if !root.theater && root.tracks.length > 0: HorizontalLayout {
+                    spacing: 12px;
+                    for t[i] in root.tracks: Card {
+                        height: 50px;
                         horizontal-stretch: 1;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 10px;
+                            Icon { y: (parent.height - self.height) / 2; d: t.name == "Microphone" ? Icons.mic : Icons.speaker; width: 18px; height: 18px; color: t.on ? Theme.accent-text : Theme.muted; }
+                            Text { text: t.name; color: Theme.text; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            Switch {
+                                y: (parent.height - self.height) / 2;
+                                checked: t.on;
+                                label: "Keep " + t.name;
+                                toggled(on) => { root.tracks-edited = true; root.track-toggled(i, on); }
+                            }
+                        }
                     }
-                    if root.trimmed: Text {
-                        text: "Trim " + Time.format(root.lo) + " – " + Time.format(root.hi) + " (" + Time.format(root.hi - root.lo) + ")";
-                        color: Theme.accent;
-                        font-size: 12.5px;
-                        vertical-alignment: center;
-                    }
-                    Button { text: "Start"; icon: Icons.scissors; clicked => { root.mark-start(); root.focus(); } }
-                    Button { text: "End"; clicked => { root.mark-end(); root.focus(); } }
-                    if root.trimmed: Button { text: "Clear"; clicked => { root.trim-start = -1; root.trim-end = -1; root.focus(); } }
+                }
+                if !root.theater: HorizontalLayout {
+                    spacing: 12px;
                     Button {
-                        text: root.saving ? "Saving…" : "Save trimmed copy";
+                        horizontal-stretch: 1;
+                        height: 40px;
+                        icon: Icons.scissors;
+                        text: root.saving ? "Saving…" : "Trim & Save";
                         primary: true;
-                        enabled: root.can-save;
-                        clicked => { root.save-trim(root.lo, root.hi); }
+                        enabled: root.valid && (root.trim-start >= 0 || root.trim-end >= 0 || root.tracks-edited);
+                        clicked => { root.save-trim(root.lo, root.hi, true); }
+                    }
+                    Button {
+                        horizontal-stretch: 1;
+                        height: 40px;
+                        icon: Icons.file;
+                        text: "Save Copy";
+                        enabled: root.valid;
+                        clicked => { root.save-trim(root.lo, root.hi, false); }
+                    }
+                    Button {
+                        horizontal-stretch: 1;
+                        height: 40px;
+                        icon: Icons.upload;
+                        text: "Upload";
+                        clicked => { root.upload(); }
                     }
                 }
             }
-            Card {
-                width: 270px;
+            if !root.theater: Card {
+                width: 240px;
                 VerticalLayout {
                     padding: 18px;
-                    spacing: 10px;
+                    spacing: 14px;
                     CardTitle { text: "Details"; icon: Icons.info; }
-                    for d in root.details: HorizontalLayout {
-                        spacing: 8px;
-                        Text { text: d.label; color: Theme.muted; font-size: 12.5px; width: 76px; }
-                        Text { text: d.value; color: Theme.text; font-size: 12.5px; overflow: elide; horizontal-stretch: 1; }
-                    }
-                    if root.tracks.length > 0: Text { text: "Audio"; color: Theme.text; font-size: 13px; font-weight: 600; }
-                    for t[i] in root.tracks: HorizontalLayout {
-                        spacing: 10px;
-                        Icon { y: (parent.height - self.height) / 2; d: t.name == "Microphone" ? Icons.mic : Icons.speaker; width: 18px; height: 18px; color: Theme.muted; }
-                        Text { text: t.name; color: Theme.text; font-size: 12.5px; vertical-alignment: center; horizontal-stretch: 1; }
-                        Switch { checked: t.on; label: t.name; toggled(on) => { root.track-toggled(i, on); } }
+                    for d in root.details: VerticalLayout {
+                        spacing: 3px;
+                        Text { text: d.label; color: Theme.muted; font-size: 12px; }
+                        Text { text: d.value; color: Theme.text; font-size: 13.5px; font-weight: 600; overflow: elide; }
                     }
                     Rectangle { vertical-stretch: 1; }
                     Text {
-                        text: "Trimming copies the selected part without re-encoding. It starts at the keyframe at or before the start mark (at most 1 s earlier).";
+                        text: "Drag the handles (or press I and O) to choose the part to keep. Trimming copies it without re-encoding, from the keyframe at or before the start (at most 1 s earlier). Trim & Save moves the original to the Recycle Bin.";
                         color: Theme.faint;
                         font-size: 11.5px;
                         wrap: word-wrap;
                     }
-                    Button { text: "Upload"; icon: Icons.cloud; clicked => { root.upload(); } }
-                    Button { text: "Open in default player"; icon: Icons.open; clicked => { root.open-external(); } }
-                    Button { text: "Show in folder"; icon: Icons.folder; clicked => { root.show-in-folder(); } }
-                    Button { text: "Move to Recycle Bin"; icon: Icons.trash; clicked => { root.delete(); } }
                 }
             }
         }

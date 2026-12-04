@@ -72,6 +72,11 @@ impl Detector {
 
 /// Executable file name of a process (e.g. "cs2.exe").
 pub fn process_exe(pid: u32) -> Option<String> {
+    process_path(pid)?.file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+/// Full path of a process's executable.
+pub fn process_path(pid: u32) -> Option<std::path::PathBuf> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 1024];
@@ -81,8 +86,7 @@ pub fn process_exe(pid: u32) -> Option<String> {
         if !ok {
             return None;
         }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        path.rsplit('\\').next().map(str::to_string)
+        Some(String::from_utf16_lossy(&buf[..len as usize]).into())
     }
 }
 

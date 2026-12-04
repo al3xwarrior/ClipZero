@@ -1,10 +1,10 @@
-import { Theme, Icons, Icon, Card, CardTitle, Button, IconButton, Switch, Dropdown, SearchBox, SettingRow } from "widgets.slint";
+import { Theme, Icons, Icon, Card, CardTitle, Button, IconButton, Switch, Dropdown, SearchBox, SettingRow, GameIcon, PageTransition } from "widgets.slint";
 import { ClipData, ClipRow, ClipActions, ClipGrid } from "clips.slint";
 import { PlayerPage, PlayerTrack, Detail } from "player.slint";
 import { StoragePage, ProviderDialog, GameUsage, ProviderRow, UploadRow, ProviderForm } from "storage.slint";
-import { ScrollView, ListView, LineEdit, AboutSlint } from "std-widgets.slint";
+import { ScrollView, ListView, LineEdit, AboutSlint, Palette } from "std-widgets.slint";
 
-export { ClipActions, PlayerTrack, Detail, GameUsage, ProviderRow, UploadRow, ProviderForm }
+export { Theme, Palette, ClipActions, PlayerTrack, Detail, GameUsage, ProviderRow, UploadRow, ProviderForm }
 
 export struct Stats {
     clips: string,
@@ -18,6 +18,8 @@ export struct GameRow {
     exe: string,
     custom: bool,
     enabled: bool,
+    icon: image,
+    initial: string,
 }
 
 export struct UiSettings {
@@ -40,26 +42,42 @@ export struct UiSettings {
     delete-after-upload: bool,
     upload-metered: bool,
     check-updates: bool,
+    light: bool,
+    accent: int,
+    animations: bool,
 }
 
 component NavItem inherits Rectangle {
     in property <string> text;
     in property <string> icon;
     in property <bool> selected;
+    in property <bool> compact;
     callback clicked();
     height: 40px;
     border-radius: 8px;
-    background: selected ? Theme.accent-dim : touch.has-hover ? #ffffff0a : transparent;
+    background: selected ? Theme.accent-dim : touch.has-hover ? Theme.hover : transparent;
+    animate background { duration: Theme.fast; }
     accessible-role: tab;
     accessible-label: text;
     accessible-item-selected: selected;
     accessible-action-default => { clicked(); }
     touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
-    HorizontalLayout {
-        padding-left: 14px;
-        spacing: 12px;
-        Icon { d: root.icon; y: (parent.height - self.height) / 2; color: root.selected ? Theme.accent : Theme.muted; }
-        Text { text: root.text; color: root.selected ? Theme.text : Theme.muted; font-size: 14px; font-weight: root.selected ? 600 : 400; vertical-alignment: center; }
+    // Selection marker
+    Rectangle {
+        x: 0;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: root.selected ? 18px : 0px;
+        border-radius: 2px;
+        background: Theme.accent;
+        animate height { duration: Theme.fast; easing: ease-out; }
+    }
+    if root.compact: Icon { d: root.icon; width: 19px; height: 19px; color: root.selected ? Theme.accent-text : Theme.muted; }
+    if !root.compact: HorizontalLayout {
+        padding-left: 12px;
+        spacing: 11px;
+        Icon { d: root.icon; y: (parent.height - self.height) / 2; width: 19px; height: 19px; color: root.selected ? Theme.accent-text : Theme.muted; }
+        Text { text: root.text; color: root.selected ? Theme.text : Theme.muted; font-size: 14px; font-weight: root.selected ? 600 : 400; vertical-alignment: center; overflow: elide; }
     }
 }
 
@@ -72,7 +90,7 @@ component PageHeader inherits HorizontalLayout {
         spacing: 2px;
         horizontal-stretch: 1;
         Text { text: root.title; color: Theme.text; font-size: 26px; font-weight: 700; }
-        Text { text: root.subtitle; color: Theme.muted; font-size: 13px; }
+        Text { text: root.subtitle; color: Theme.muted; font-size: 13px; overflow: elide; }
     }
     @children
 }
@@ -83,19 +101,19 @@ component StatCard inherits Card {
     in property <string> label;
     height: 92px;
     horizontal-stretch: 1;
-    min-width: 120px;
+    min-width: 110px;
     accessible-role: text;
     accessible-label: label + ": " + value;
     VerticalLayout {
         padding: 14px;
         spacing: 4px;
-        HorizontalLayout { alignment: start; Icon { d: root.icon; color: Theme.accent; } }
+        HorizontalLayout { alignment: start; Icon { d: root.icon; color: Theme.accent-text; } }
         Text { text: root.value; color: Theme.text; font-size: 19px; font-weight: 700; overflow: elide; }
-        Text { text: root.label; color: Theme.muted; font-size: 12px; }
+        Text { text: root.label; color: Theme.muted; font-size: 12px; overflow: elide; }
     }
 }
 
-// Recording state pill + Quick Clip button, shown on Home and Library.
+// Recording state pill + Quick Clip button, shown on Home.
 component RecordingControls inherits HorizontalLayout {
     in property <bool> recording;
     in property <bool> paused;
@@ -111,16 +129,32 @@ component RecordingControls inherits HorizontalLayout {
         width: pill.preferred-width + 24px;
         y: (parent.height - self.height) / 2;
         border-radius: 8px;
-        background: recording ? #3a1515 : Theme.card;
+        background: recording ? (Theme.light ? #fde8e8 : #3a1515) : Theme.card;
         border-width: 1px;
-        border-color: recording ? #5a2020 : Theme.border;
+        border-color: recording ? (Theme.light ? #f5b5b5 : #5a2020) : Theme.border;
+        animate background, border-color { duration: Theme.slow; }
         pill := HorizontalLayout {
             x: 12px;
             spacing: 8px;
-            Rectangle { y: (parent.height - 8px) / 2; width: 8px; height: 8px; border-radius: 4px; background: recording ? #ff4d4d : paused ? Theme.accent : Theme.faint; }
+            Rectangle {
+                y: (parent.height - 8px) / 2;
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: recording ? #ff4d4d : paused ? Theme.accent : Theme.faint;
+                // Pulses while recording.
+                opacity: recording && blink.on ? 0.35 : 1;
+                animate opacity { duration: Theme.animations ? 700ms : 0ms; easing: ease-in-out; }
+                blink := Timer {
+                    property <bool> on;
+                    interval: 800ms;
+                    running: root.recording && Theme.animations;
+                    triggered => { self.on = !self.on; }
+                }
+            }
             VerticalLayout {
                 alignment: center;
-                Text { text: recording ? "Recording · " + game : paused ? "Paused" : "Not recording"; color: recording ? #ff8080 : paused ? Theme.accent : Theme.muted; font-size: 12px; font-weight: 600; }
+                Text { text: recording ? "Recording · " + game : paused ? "Paused" : "Not recording"; color: recording ? (Theme.light ? #c62828 : #ff8080) : paused ? Theme.accent-text : Theme.muted; font-size: 12px; font-weight: 600; }
                 if recording: Text { text: time; color: Theme.muted; font-size: 11px; }
             }
         }
@@ -162,10 +196,11 @@ export component MainWindow inherits Window {
     // Fits a 1080p screen at 150% scaling (1280x720 logical, minus the taskbar).
     preferred-width: 1180px;
     preferred-height: 640px;
-    min-width: 900px;
+    min-width: 760px;
     min-height: 540px;
     background: Theme.bg;
     default-font-family: "Segoe UI";
+    full-screen: root.page == 5 && root.player-theater;
 
     in-out property <int> page: 0;
     in property <string> version;
@@ -184,7 +219,6 @@ export component MainWindow inherits Window {
     in property <string> recording-game;
     in property <string> recording-time;
     in property <Stats> stats;
-    in property <[ClipRow]> recent-rows;
     in property <[ClipRow]> library-rows;
     in property <int> clip-count;
     in property <string> library-summary;
@@ -217,6 +251,7 @@ export component MainWindow inherits Window {
     // Player page (page 5, opened from a clip; `return-page` is where Back goes).
     in-out property <int> return-page;
     in property <image> player-frame;
+    in property <[image]> player-strip;
     in property <string> player-title;
     in property <string> player-subtitle;
     in property <bool> player-playing;
@@ -226,6 +261,8 @@ export component MainWindow inherits Window {
     in property <[Detail]> player-details;
     in property <string> player-error;
     in property <bool> player-saving;
+    in-out property <bool> player-muted;
+    in-out property <bool> player-theater;
     in-out property <float> trim-start: -1;
     in-out property <float> trim-end: -1;
 
@@ -248,13 +285,17 @@ export component MainWindow inherits Window {
     // Leaving the player page (Back, Escape or the sidebar) stops playback.
     callback player-stopped();
     changed page => {
-        if (self.page != 5) { root.player-stopped(); }
+        if (self.page != 5) {
+            root.player-theater = false;
+            root.player-stopped();
+        }
         if (self.page == 4) { root.storage-shown(); }
     }
     callback player-toggle();
     callback player-seek(float);
     callback player-track(int, bool);
-    callback player-trim(float, float);
+    callback player-mute(bool);
+    callback player-trim(float, float, bool);
     callback player-open-external();
     callback player-show-in-folder();
     callback player-delete();
@@ -276,6 +317,9 @@ export component MainWindow inherits Window {
     property <string> rename-path;
     property <string> rename-text;
     property <bool> capturing-hotkey;
+    // The sidebar shows only icons in a narrow window.
+    property <bool> compact: root.width < 1000px;
+    property <length> sidebar-width: root.page == 5 && root.player-theater ? 0px : compact ? 64px : 170px;
 
     function start-rename(clip: ClipData) {
         rename-path = clip.path;
@@ -283,57 +327,66 @@ export component MainWindow inherits Window {
         rename-popup.show();
     }
 
-    HorizontalLayout {
-        // Sidebar
-        Rectangle {
-            width: 210px;
-            background: Theme.sidebar;
+    // Sidebar
+    Rectangle {
+        x: 0;
+        width: root.sidebar-width;
+        animate width { duration: Theme.slow; easing: ease-in-out; }
+        background: Theme.sidebar;
+        clip: true;
+        VerticalLayout {
+            padding: root.compact ? 10px : 14px;
+            padding-top: 22px;
+            spacing: 4px;
             VerticalLayout {
-                padding: 14px;
-                padding-top: 24px;
-                spacing: 4px;
-                VerticalLayout {
-                    padding-bottom: 22px;
-                    spacing: 6px;
-                    alignment: center;
-                    Image { source: @image-url("../assets/logo.png"); height: 52px; image-fit: contain; }
-                    Text { text: "ClipZero"; color: Theme.text; font-size: 22px; font-weight: 800; horizontal-alignment: center; }
-                }
-                NavItem { text: "Home"; icon: Icons.home; selected: root.page == 0; clicked => { root.page = 0; } }
-                NavItem { text: "Library"; icon: Icons.film; selected: root.page == 1; clicked => { root.page = 1; } }
-                NavItem { text: "Games"; icon: Icons.gamepad; selected: root.page == 2; clicked => { root.page = 2; } }
-                NavItem { text: "Settings"; icon: Icons.sliders; selected: root.page == 3; clicked => { root.page = 3; } }
-                NavItem { text: "Storage"; icon: Icons.database; selected: root.page == 4; clicked => { root.page = 4; } }
-                Rectangle { vertical-stretch: 1; }
-                HorizontalLayout {
-                    spacing: 10px;
-                    padding-left: 6px;
-                    Rectangle {
-                        y: 4px;
-                        width: 10px;
-                        height: 10px;
-                        border-radius: 5px;
-                        background: root.status-kind == 1 ? Theme.ok : root.status-kind == 2 ? Theme.accent : root.status-kind == 3 ? Theme.danger : Theme.faint;
-                    }
-                    VerticalLayout {
-                        Text { text: root.status-text; color: Theme.text; font-size: 12px; font-weight: 600; overflow: elide; }
-                        Text { text: root.status-detail; color: Theme.faint; font-size: 11px; overflow: elide; }
-                    }
-                }
-                HorizontalLayout { padding-left: 6px; Text { text: "v" + root.version; color: Theme.faint; font-size: 11px; } }
+                padding-bottom: root.compact ? 18px : 22px;
+                spacing: 6px;
+                alignment: center;
+                Image { source: @image-url("../assets/logo.png"); height: root.compact ? 36px : 46px; image-fit: contain; animate height { duration: Theme.slow; } }
+                if !root.compact: Text { text: "ClipZero"; color: Theme.text; font-size: 20px; font-weight: 800; horizontal-alignment: center; }
             }
+            NavItem { text: "Home"; icon: Icons.home; compact: root.compact; selected: root.page == 0; clicked => { root.page = 0; } }
+            NavItem { text: "Games"; icon: Icons.gamepad; compact: root.compact; selected: root.page == 2; clicked => { root.page = 2; } }
+            NavItem { text: "Settings"; icon: Icons.settings; compact: root.compact; selected: root.page == 3; clicked => { root.page = 3; } }
+            NavItem { text: "Storage"; icon: Icons.database; compact: root.compact; selected: root.page == 4; clicked => { root.page = 4; } }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                spacing: 10px;
+                padding-left: root.compact ? 0 : 6px;
+                alignment: root.compact ? center : start;
+                Rectangle {
+                    y: 4px;
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    background: root.status-kind == 1 ? Theme.ok : root.status-kind == 2 ? Theme.accent : root.status-kind == 3 ? Theme.danger : Theme.faint;
+                    animate background { duration: Theme.slow; }
+                    accessible-role: text;
+                    accessible-label: root.status-text;
+                }
+                if !root.compact: VerticalLayout {
+                    Text { text: root.status-text; color: Theme.text; font-size: 12px; font-weight: 600; overflow: elide; }
+                    Text { text: root.status-detail; color: Theme.faint; font-size: 11px; overflow: elide; }
+                }
+            }
+            if !root.compact: HorizontalLayout { padding-left: 6px; Text { text: "v" + root.version; color: Theme.faint; font-size: 11px; } }
         }
+    }
 
-        // Pages
-        Rectangle {
-            horizontal-stretch: 1;
-            if root.page == 0: VerticalLayout {
+    // Pages
+    Rectangle {
+        x: root.sidebar-width;
+        width: root.width - root.sidebar-width;
+        animate x, width { duration: Theme.slow; easing: ease-in-out; }
+
+        if root.page == 0: PageTransition {
+            VerticalLayout {
                 padding: 28px;
                 padding-bottom: 0;
-                spacing: 20px;
+                spacing: 18px;
                 PageHeader {
                     title: "Home";
-                    subtitle: "Your game clips, ready to share.";
+                    subtitle: root.library-summary;
                     RecordingControls {
                         recording: root.recording;
                         game: root.recording-game;
@@ -349,7 +402,7 @@ export component MainWindow inherits Window {
                         padding: 14px;
                         padding-left: 18px;
                         spacing: 10px;
-                        Icon { y: (parent.height - self.height) / 2; d: Icons.download; width: 20px; height: 20px; color: Theme.accent; }
+                        Icon { y: (parent.height - self.height) / 2; d: Icons.download; width: 20px; height: 20px; color: Theme.accent-text; }
                         VerticalLayout {
                             alignment: center;
                             horizontal-stretch: 1;
@@ -379,56 +432,17 @@ export component MainWindow inherits Window {
                     StatCard { icon: Icons.bolt; value: root.stats.quality; label: "Recording quality"; }
                 }
                 HorizontalLayout {
-                    Text { text: "Recent clips"; color: Theme.text; font-size: 17px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
-                    if root.clip-count > 0: Button { text: "View all"; clicked => { root.page = 1; } }
-                }
-                if root.clip-count == 0: EmptyState {
-                    vertical-stretch: 1;
-                    title: "No clips yet";
-                    text: "Start a game and press " + root.settings.hotkey + " to save the last moments. Clips appear here.";
-                }
-                if root.clip-count > 0: Flickable {
-                    vertical-stretch: 1;
-                    content-height: home-grid.preferred-height;
-                    home-grid := ClipGrid {
-                        width: parent.width;
-                        scrolls: false;
-                        rows: root.recent-rows;
-                        init => { root.columns-changed(self.columns); }
-                        changed columns => { root.columns-changed(self.columns); }
-                        request-rename(c) => { root.start-rename(c); }
-                    }
-                }
-            }
-
-            if root.page == 1: VerticalLayout {
-                padding: 28px;
-                padding-bottom: 0;
-                spacing: 18px;
-                PageHeader {
-                    title: "Library";
-                    subtitle: root.library-summary;
-                    RecordingControls {
-                        recording: root.recording;
-                        game: root.recording-game;
-                        time: root.recording-time;
-                        hotkey: root.settings.hotkey;
-                        paused: root.status-kind == 2;
-                        quick-clip => { root.quick-clip(); }
-                        pause-toggled => { root.pause-toggled(); }
-                    }
-                }
-                HorizontalLayout {
                     spacing: 10px;
                     SearchBox {
                         horizontal-stretch: 1;
+                        min-width: 140px;
                         placeholder: "Search your clips…";
                         text <=> root.search;
                         edited => { root.filter-changed(); }
                     }
                     Dropdown {
                         y: 2px;
-                        width: 190px;
+                        width: root.compact ? 150px : 180px;
                         label: "Game";
                         options: root.game-filter-options;
                         current-index <=> root.game-filter;
@@ -436,7 +450,7 @@ export component MainWindow inherits Window {
                     }
                     Dropdown {
                         y: 2px;
-                        width: 150px;
+                        width: root.compact ? 130px : 150px;
                         label: "Date";
                         options: ["Any time", "Today", "Last 7 days", "Last 30 days"];
                         current-index <=> root.date-filter;
@@ -444,7 +458,7 @@ export component MainWindow inherits Window {
                     }
                     Dropdown {
                         y: 2px;
-                        width: 150px;
+                        width: root.compact ? 130px : 150px;
                         label: "Sort";
                         options: ["Newest first", "Oldest first", "Largest first", "Longest first"];
                         current-index <=> root.sort;
@@ -454,7 +468,7 @@ export component MainWindow inherits Window {
                 if root.library-rows.length == 0: EmptyState {
                     vertical-stretch: 1;
                     title: root.clip-count == 0 ? "No clips yet" : "No matching clips";
-                    text: root.clip-count == 0 ? "Saved clips appear here." : "Try a different search or filter.";
+                    text: root.clip-count == 0 ? "Start a game and press " + root.settings.hotkey + " to save the last moments. Clips appear here." : "Try a different search or filter.";
                 }
                 if root.library-rows.length > 0: ClipGrid {
                     vertical-stretch: 1;
@@ -464,8 +478,10 @@ export component MainWindow inherits Window {
                     request-rename(c) => { root.start-rename(c); }
                 }
             }
+        }
 
-            if root.page == 2: VerticalLayout {
+        if root.page == 2: PageTransition {
+            VerticalLayout {
                 padding: 28px;
                 spacing: 18px;
                 PageHeader {
@@ -488,11 +504,21 @@ export component MainWindow inherits Window {
                     vertical-stretch: 1;
                     ListView {
                         for game[i] in root.games: Rectangle {
-                            height: 56px;
+                            height: 58px;
+                            background: row-touch.has-hover ? Theme.hover : transparent;
+                            animate background { duration: Theme.fast; }
+                            row-touch := TouchArea { }
                             HorizontalLayout {
-                                padding-left: 18px;
+                                padding-left: 16px;
                                 padding-right: 18px;
                                 spacing: 12px;
+                                GameIcon {
+                                    y: (parent.height - self.height) / 2;
+                                    width: 32px;
+                                    icon: game.icon;
+                                    initial: game.initial;
+                                    opacity: game.enabled ? 1 : 0.45;
+                                }
                                 VerticalLayout {
                                     alignment: center;
                                     horizontal-stretch: 1;
@@ -504,10 +530,10 @@ export component MainWindow inherits Window {
                                             width: tag.preferred-width + 10px;
                                             border-radius: 4px;
                                             background: Theme.accent-dim;
-                                            tag := Text { text: "Added by you"; color: Theme.accent; font-size: 11px; }
+                                            tag := Text { text: "Added by you"; color: Theme.accent-text; font-size: 11px; }
                                         }
                                     }
-                                    Text { text: game.exe; color: Theme.faint; font-size: 12px; }
+                                    Text { text: game.exe; color: Theme.faint; font-size: 12px; overflow: elide; }
                                 }
                                 if game.custom: IconButton {
                                     y: (parent.height - self.height) / 2;
@@ -527,8 +553,10 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+        }
 
-            if root.page == 3: ScrollView {
+        if root.page == 3: PageTransition {
+            ScrollView {
                 VerticalLayout {
                     padding: 28px;
                     spacing: 16px;
@@ -598,6 +626,55 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             padding: 18px;
                             spacing: 10px;
+                            CardTitle { text: "Appearance"; icon: Icons.palette; }
+                            SettingRow {
+                                label: "Theme";
+                                Dropdown {
+                                    width: 160px;
+                                    label: "Theme";
+                                    options: ["Dark", "Light"];
+                                    current-index: root.settings.light ? 1 : 0;
+                                    selected(i) => { root.settings.light = i == 1; Theme.light = i == 1; root.settings-changed(); }
+                                }
+                            }
+                            SettingRow {
+                                label: "Accent color";
+                                hint: Theme.accent-names[Theme.accent-index];
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: end;
+                                    for c[i] in Theme.accents: Rectangle {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 24px;
+                                        height: 24px;
+                                        border-radius: 12px;
+                                        background: c;
+                                        border-width: i == Theme.accent-index ? 3px : 0px;
+                                        border-color: Theme.text;
+                                        transform-scale: swatch.has-hover ? 115% : 100%;
+                                        animate transform-scale, border-width { duration: Theme.fast; easing: ease-out; }
+                                        accessible-role: radio-button;
+                                        accessible-label: Theme.accent-names[i];
+                                        accessible-checked: i == Theme.accent-index;
+                                        accessible-action-default => { root.settings.accent = i; Theme.accent-index = i; root.settings-changed(); }
+                                        swatch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.settings.accent = i; Theme.accent-index = i; root.settings-changed(); }
+                                        }
+                                    }
+                                }
+                            }
+                            SettingRow {
+                                label: "Animations";
+                                hint: "Transitions, hover effects and popups. Turn off to keep things still.";
+                                Switch { y: (parent.height - self.height) / 2; label: "Animations"; checked: root.settings.animations; toggled(on) => { root.settings.animations = on; Theme.animations = on; root.settings-changed(); } }
+                            }
+                        }
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding: 18px;
+                            spacing: 10px;
                             CardTitle { text: "Game Detection"; icon: Icons.gamepad; }
                             SettingRow {
                                 label: "Automatically detect games";
@@ -625,6 +702,7 @@ export component MainWindow inherits Window {
                                     background: Theme.field;
                                     border-width: 1px;
                                     border-color: root.capturing-hotkey ? Theme.accent : Theme.border;
+                                    animate border-color { duration: Theme.fast; }
                                     accessible-role: button;
                                     accessible-label: "Quick Clip hotkey: " + root.settings.hotkey;
                                     accessible-action-default => { capture.start(); }
@@ -662,8 +740,8 @@ export component MainWindow inherits Window {
                                     HorizontalLayout {
                                         padding-left: 12px;
                                         padding-right: 10px;
-                                        Text { text: root.capturing-hotkey ? "Press keys…" : root.settings.hotkey; color: root.capturing-hotkey ? Theme.accent : Theme.text; font-size: 13px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                                        Icon { d: Icons.pencil; y: (parent.height - self.height) / 2; width: 16px; height: 16px; color: Theme.muted; }
+                                        Text { text: root.capturing-hotkey ? "Press keys…" : root.settings.hotkey; color: root.capturing-hotkey ? Theme.accent-text : Theme.text; font-size: 13px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                                        Icon { d: Icons.pencil; y: (parent.height - self.height) / 2; width: 15px; height: 15px; color: Theme.muted; }
                                     }
                                 }
                             }
@@ -736,10 +814,20 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
+                    // Credits
+                    Text {
+                        text: "Icons: Atlas Icons by Vectopus (iconsatlas.com), MIT License.";
+                        color: Theme.faint;
+                        font-size: 11.5px;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
                 }
             }
+        }
 
-            if root.page == 4: StoragePage {
+        if root.page == 4: PageTransition {
+            StoragePage {
                 clips-size: root.clips-size;
                 drive-text: root.drive-text;
                 drive-fraction: root.drive-fraction;
@@ -765,50 +853,56 @@ export component MainWindow inherits Window {
                 uploads-clear => { root.uploads-clear(); }
             }
         }
-    }
 
-    if root.page == 5: Rectangle {
-        x: 210px;
-        width: root.width - 210px;
-        background: Theme.bg;
-        PlayerPage {
-            frame: root.player-frame;
-            title: root.player-title;
-            subtitle: root.player-subtitle;
-            playing: root.player-playing;
-            position: root.player-position;
-            duration: root.player-duration;
-            tracks: root.player-tracks;
-            details: root.player-details;
-            error: root.player-error;
-            saving: root.player-saving;
-            trim-start <=> root.trim-start;
-            trim-end <=> root.trim-end;
-            init => { self.focus(); }
-            close => { root.page = root.return-page; }
-            toggle => { root.player-toggle(); }
-            seek(t) => { root.player-seek(t); }
-            track-toggled(i, on) => { root.player-track(i, on); }
-            save-trim(a, b) => { root.player-trim(a, b); }
-            open-external => { root.player-open-external(); }
-            show-in-folder => { root.player-show-in-folder(); }
-            delete => { root.player-delete(); }
-            upload => { root.player-upload(); }
+        if root.page == 5: PageTransition {
+            background: Theme.bg;
+            PlayerPage {
+                frame: root.player-frame;
+                strip: root.player-strip;
+                title: root.player-title;
+                subtitle: root.player-subtitle;
+                playing: root.player-playing;
+                position: root.player-position;
+                duration: root.player-duration;
+                tracks: root.player-tracks;
+                details: root.player-details;
+                error: root.player-error;
+                saving: root.player-saving;
+                muted <=> root.player-muted;
+                theater <=> root.player-theater;
+                trim-start <=> root.trim-start;
+                trim-end <=> root.trim-end;
+                init => { self.focus(); }
+                close => { root.page = root.return-page; }
+                toggle => { root.player-toggle(); }
+                seek(t) => { root.player-seek(t); }
+                track-toggled(i, on) => { root.player-track(i, on); }
+                mute-toggled(m) => { root.player-mute(m); }
+                save-trim(a, b, replace) => { root.player-trim(a, b, replace); }
+                open-external => { root.player-open-external(); }
+                show-in-folder => { root.player-show-in-folder(); }
+                delete => { root.player-delete(); }
+                upload => { root.player-upload(); }
+            }
         }
     }
 
     // Toast
     if root.toast != "": Rectangle {
-        x: (root.width - self.width) / 2 + 105px;
-        y: root.height - 70px;
-        width: min(toast-text.preferred-width + 36px, root.width - 260px);
+        property <bool> shown;
+        x: root.sidebar-width + (root.width - root.sidebar-width - self.width) / 2;
+        y: root.height - (shown ? 70px : 50px);
+        width: min(toast-text.preferred-width + 36px, root.width - root.sidebar-width - 40px);
         height: 44px;
         border-radius: 8px;
-        background: #262626;
+        background: Theme.popup;
         border-width: 1px;
-        border-color: #3a3a3a;
+        border-color: Theme.border;
         drop-shadow-blur: 14px;
-        drop-shadow-color: #00000090;
+        drop-shadow-color: Theme.shadow;
+        opacity: shown ? 1 : 0;
+        animate y, opacity { duration: Theme.slow; easing: ease-out; }
+        Timer { interval: 1ms; running: !parent.shown; triggered => { parent.shown = true; } }
         toast-text := Text { text: root.toast; color: Theme.text; font-size: 13px; overflow: elide; width: parent.width - 36px; horizontal-alignment: center; }
     }
 
@@ -827,12 +921,12 @@ export component MainWindow inherits Window {
         height: 170px;
         close-policy: close-on-click-outside;
         Rectangle {
-            background: #1e1e1e;
+            background: Theme.popup;
             border-radius: 10px;
             border-width: 1px;
             border-color: Theme.border;
             drop-shadow-blur: 20px;
-            drop-shadow-color: #000000a0;
+            drop-shadow-color: Theme.shadow;
             VerticalLayout {
                 padding: 20px;
                 spacing: 14px;

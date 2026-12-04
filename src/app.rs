@@ -587,6 +587,18 @@ impl App {
         log(format!("recording {} (pid {pid}, {:?})", game.name, s.capture));
         let session = Session::start(cfg, sink);
         let body = format!("Press {} to save the last {} seconds.", s.hotkey, s.replay_seconds);
+        // Remember where the game lives, so the window can show its icon.
+        if let Some(exe) = crate::games::process_path(pid)
+            && self.settings.game_paths.get(&game.name) != Some(&exe)
+        {
+            self.settings.game_paths.insert(game.name.clone(), exe);
+            if let Err(e) = self.settings.save() {
+                log(format!("could not save settings: {e}"));
+            }
+            if let Some(ui) = &mut self.ui {
+                ui.set_game_paths(&self.settings.game_paths);
+            }
+        }
         self.rec = Some(Recording { session, game, pid, hwnd: hwnd.0 as isize, process, wait, id, started: Instant::now() });
         self.problem = None;
         self.notify(&format!("Recording {}", self.rec.as_ref().unwrap().game.name), &body, false);

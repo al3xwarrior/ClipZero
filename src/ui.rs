@@ -5,7 +5,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -43,7 +43,7 @@ use windows::{
         UI::{
             Shell::{
                 Common::COMDLG_FILTERSPEC, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName,
-                SIGDN_FILESYSPATH, SIIGBF_THUMBNAILONLY, ShellExecuteW,
+                SIGDN_FILESYSPATH, SIIGBF, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY, ShellExecuteW,
             },
             WindowsAndMessaging::{SW_SHOWNORMAL, SetForegroundWindow},
         },
@@ -65,7 +65,10 @@ slint::include_modules!();
 const THUMB_CACHE: usize = 120;
 /// Requested thumbnail size (fits a card on a 150% display).
 const THUMB_SIZE: (i32, i32) = (400, 225);
-const HOME_ROWS: usize = 2;
+/// Requested game icon size.
+const ICON_SIZE: i32 = 64;
+/// Frames in the editor's trim strip.
+const STRIP_FRAMES: usize = 10;
 const PAGE_PLAYER: i32 = 5;
 
 pub struct Ui {
@@ -74,8 +77,8 @@ pub struct Ui {
     all: Vec<ClipInfo>,
     game_names: Vec<String>,
     library_grid: Rc<Grid>,
-    recent_grid: Rc<Grid>,
     thumbs: Rc<ThumbCache>,
+    games_model: Rc<VecModel<GameRow>>,
     choices: Choices,
     /// (exe, custom) for each row of the Games page.
     game_rows: Vec<(String, bool)>,
@@ -90,6 +93,7 @@ pub struct Ui {
     player_gen: u64,
     /// Set to stop a Google sign-in that is waiting for the browser.
     sign_in_cancel: Arc<AtomicBool>,
+    light: bool,
 }
 
 impl Ui {
@@ -98,10 +102,10 @@ impl Ui {
         window.set_version(env!("CARGO_PKG_VERSION").into());
 
         let thumbs = Rc::new(ThumbCache::new(spawn_thumbnailer()));
-        let library_grid = Rc::new(Grid::new(thumbs.clone(), None));
-        let recent_grid = Rc::new(Grid::new(thumbs.clone(), Some(HOME_ROWS)));
+        let library_grid = Rc::new(Grid::new(thumbs.clone()));
         window.set_library_rows(ModelRc::from(library_grid.clone() as Rc<dyn Model<Data = ClipRow>>));
-        window.set_recent_rows(ModelRc::from(recent_grid.clone() as Rc<dyn Model<Data = ClipRow>>));
+        let games_model = Rc::new(VecModel::<GameRow>::default());
+        window.set_games(ModelRc::from(games_model.clone()));
 
         window.on_quick_clip(|| with_app(|a| a.save_clip()));
         window.on_pause_toggled(|| with_app(|a| a.toggle_pause()));
@@ -147,6 +151,7 @@ impl Ui {
                         s.custom_games.retain(|g| !g.exe.eq_ignore_ascii_case(&exe));
                         s.excluded_games.retain(|e| !e.eq_ignore_ascii_case(&exe));
                         s.custom_games.push(Game { name: name.clone(), exe, title_contains: None });
+                        s.game_paths.insert(name.clone(), path);
                     });
                     if let Some(ui) = &a.ui {
                         ui.toast(&format!("{name} added. It is recorded whenever it is in front."));
@@ -188,10 +193,17 @@ impl Ui {
         window.on_player_track(|i, on| {
             with_ui(move |ui| {
                 ui.window.get_player_tracks().set_row_data(i as usize, PlayerTrack { name: track_name(i as usize, ui.window.get_player_tracks().row_count()).into(), on });
-                ui.send_player(player::Command::Track(i as usize, on));
+                ui.send_player(player::Command::Track(i as usize, on && !ui.window.get_player_muted()));
             })
         });
-        window.on_player_trim(|start, end| with_ui(move |ui| ui.save_trim(start as f64, end as f64)));
+        window.on_player_mute(|muted| {
+            with_ui(move |ui| {
+                for (i, t) in ui.window.get_player_tracks().iter().enumerate() {
+                    ui.send_player(player::Command::Track(i, t.on && !muted));
+                }
+            })
+        });
+        window.on_player_trim(|start, end, replace| with_ui(move |ui| ui.save_trim(start as f64, end as f64, replace)));
         window.on_player_open_external(|| {
             with_ui(|ui| {
                 ui.send_player(player::Command::Pause);
@@ -334,8 +346,8 @@ impl Ui {
             all: Vec::new(),
             game_names: Vec::new(),
             library_grid,
-            recent_grid,
             thumbs,
+            games_model,
             choices: Choices::default(),
             game_rows: Vec::new(),
             clips_dir: PathBuf::new(),
@@ -347,6 +359,7 @@ impl Ui {
             player_path: PathBuf::new(),
             player_gen: 0,
             sign_in_cancel: Arc::new(AtomicBool::new(false)),
+            light: false,
         };
         ui.load_settings(settings);
         ui.sync();
@@ -364,15 +377,37 @@ impl Ui {
         }
         // Restore it if minimized (also overrides a minimized start requested by the launcher).
         self.window.window().set_minimized(false);
+        self.title_bar();
         if let Some(h) = hwnd(&self.window) {
             unsafe {
-                // Dark title bar matching the window background (Windows 11; ignored elsewhere).
-                let dark = BOOL(1);
-                let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, size_of::<BOOL>() as u32);
-                let caption = 0x0010_1010u32;
-                let _ = DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, &caption as *const _ as _, 4);
                 let _ = SetForegroundWindow(h);
             }
+        }
+    }
+
+    /// Title bar matching the window background (Windows 11; ignored elsewhere).
+    fn title_bar(&self) {
+        let Some(h) = hwnd(&self.window) else { return };
+        unsafe {
+            let dark = BOOL(!self.light as i32);
+            let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, size_of::<BOOL>() as u32);
+            // COLORREF is 0x00BBGGRR; same as Theme.bg.
+            let caption: u32 = if self.light { 0x00f5_f3f3 } else { 0x0010_1010 };
+            let _ = DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, &caption as *const _ as _, 4);
+        }
+    }
+
+    /// Where each game's executable is (for game icons).
+    pub fn set_game_paths(&mut self, paths: &BTreeMap<String, PathBuf>) {
+        if *self.thumbs.game_paths.borrow() == *paths {
+            return;
+        }
+        *self.thumbs.game_paths.borrow_mut() = paths.clone();
+        self.library_grid.refresh();
+        for i in 0..self.games_model.row_count() {
+            let mut row = self.games_model.row_data(i).unwrap();
+            row.icon = self.thumbs.game_icon(&row.name);
+            self.games_model.set_row_data(i, row);
         }
     }
 
@@ -433,7 +468,6 @@ impl Ui {
                 self.window.set_game_filter(index as i32);
                 self.game_names = names;
                 self.window.set_clip_count(self.all.len() as i32);
-                self.recent_grid.set(self.all.clone());
                 self.refresh_library();
                 self.refresh_stats();
             }
@@ -452,11 +486,11 @@ impl Ui {
         match info {
             Some(c) => {
                 w.set_player_title(title(c).into());
-                w.set_player_subtitle(format!("{} · {}", game_label(&c.game), local_date(c.created)).into());
+                w.set_player_subtitle(format!("{} · {} · {}", local_date(c.created), clock(c.duration.round() as u64), size(c.size)).into());
                 details.push(("Game", game_label(&c.game).to_string()));
-                details.push(("Recorded", local_date(c.created)));
+                details.push(("Recorded", format!("{}, {}", local_date(c.created), local_time(c.created))));
                 details.push(("Length", clock(c.duration.round() as u64)));
-                details.push(("Resolution", format!("{}x{}", c.width, c.height)));
+                details.push(("Resolution", format!("{} × {}", c.width, c.height)));
                 details.push(("Size", size(c.size)));
             }
             None => {
@@ -469,6 +503,8 @@ impl Ui {
         w.set_player_details(ModelRc::new(VecModel::from(details)));
         w.set_player_tracks(ModelRc::new(VecModel::<PlayerTrack>::default()));
         w.set_player_frame(Image::default());
+        w.set_player_strip(ModelRc::default());
+        w.set_player_muted(false);
         w.set_player_error("".into());
         w.set_player_position(0.0);
         w.set_player_duration(info.map_or(0.0, |c| c.duration as f32));
@@ -484,6 +520,19 @@ impl Ui {
         self.player = Some(Player::open(path.clone(), move |e| {
             let _ = slint::invoke_from_event_loop(move || with_ui(move |ui| ui.on_player(gen_, e)));
         }));
+        // Frames for the trim strip, decoded separately so playback starts at once.
+        let strip_path = path.clone();
+        std::thread::spawn(move || {
+            let frames = player::filmstrip(&strip_path, STRIP_FRAMES).unwrap_or_default();
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ui(move |ui| {
+                    if ui.player_gen == gen_ {
+                        let images: Vec<Image> = frames.into_iter().map(Image::from_rgb8).collect();
+                        ui.window.set_player_strip(ModelRc::new(VecModel::from(images)));
+                    }
+                })
+            });
+        });
         self.player_path = path;
     }
 
@@ -527,17 +576,34 @@ impl Ui {
         }
     }
 
-    /// Writes "<name> (trimmed).mp4" next to the clip on a worker thread.
-    fn save_trim(&mut self, start: f64, end: f64) {
+    /// Writes the kept range and audio tracks to "<name> (trimmed).mp4" next to the clip on a
+    /// worker thread. With `replace`, that file then takes the clip's place and the original
+    /// goes to the Recycle Bin.
+    fn save_trim(&mut self, start: f64, end: f64, replace: bool) {
         let src = self.player_path.clone();
         let dst = crate::trim::trimmed_name(&src);
+        let keep: Vec<bool> = self.window.get_player_tracks().iter().map(|t| t.on).collect();
         self.window.set_player_saving(true);
         std::thread::spawn(move || {
-            let result = crate::trim::trim(&src, &dst, start, end).map_err(|e| e.to_string());
+            let result = crate::trim::trim(&src, &dst, start, end, &keep).map_err(|e| e.to_string());
             let _ = slint::invoke_from_event_loop(move || {
                 with_ui(move |ui| {
                     ui.window.set_player_saving(false);
                     match result {
+                        Ok(secs) if replace => match ui.replace_clip(&src, &dst) {
+                            Ok(()) => {
+                                ui.toast(&format!("Trimmed to {}. The original is in the Recycle Bin.", clock(secs.round() as u64)));
+                                ui.sync();
+                                if ui.window.get_page() == PAGE_PLAYER {
+                                    ui.play(src);
+                                }
+                            }
+                            Err(e) => {
+                                let name = dst.file_name().unwrap_or_default().to_string_lossy();
+                                ui.toast(&format!("Saved as {name}, but could not replace the clip: {e}"));
+                                ui.sync();
+                            }
+                        },
                         Ok(secs) => {
                             let name = dst.file_name().unwrap_or_default().to_string_lossy();
                             ui.toast(&format!("Saved {name} ({})", clock(secs.round() as u64)));
@@ -548,6 +614,20 @@ impl Ui {
                 })
             });
         });
+    }
+
+    /// Moves `src` to the Recycle Bin and renames `trimmed` to its name, keeping its creation date.
+    fn replace_clip(&mut self, src: &Path, trimmed: &Path) -> Result<(), String> {
+        use std::os::windows::fs::FileTimesExt;
+        let created = std::fs::metadata(src).and_then(|m| m.created()).map_err(|e| e.to_string())?;
+        self.stop_player(); // releases the file
+        crate::library::recycle(src)?;
+        std::fs::rename(trimmed, src).map_err(|e| e.to_string())?;
+        // Best effort: the clip keeps its place in the list (sorted by creation date).
+        if let Ok(f) = std::fs::File::options().write(true).open(src) {
+            let _ = f.set_times(std::fs::FileTimes::new().set_created(created));
+        }
+        Ok(())
     }
 
     fn set_form_status(&self, text: &str, error: bool, busy: bool) {
@@ -622,7 +702,6 @@ impl Ui {
 
     fn set_columns(&self, n: usize) {
         self.library_grid.set_columns(n);
-        self.recent_grid.set_columns(n);
     }
 
     fn refresh_library(&self) {
@@ -697,8 +776,19 @@ impl Ui {
     pub fn on_thumbnail(&self, path: PathBuf, pixels: Option<SharedPixelBuffer<Rgba8Pixel>>) {
         let Some(pixels) = pixels else { return };
         self.thumbs.insert(path.clone(), Image::from_rgba8(pixels));
-        self.library_grid.changed(&path);
-        self.recent_grid.changed(&path);
+        if is_exe(&path) {
+            // A game icon: it may appear on any clip card and in the games list.
+            self.library_grid.refresh();
+            for i in 0..self.games_model.row_count() {
+                let mut row = self.games_model.row_data(i).unwrap();
+                if row.icon.size().width == 0 {
+                    row.icon = self.thumbs.game_icon(&row.name);
+                    self.games_model.set_row_data(i, row);
+                }
+            }
+        } else {
+            self.library_grid.changed(&path);
+        }
     }
 
     /// Fills every settings control from `s`.
@@ -775,7 +865,17 @@ impl Ui {
             delete_after_upload: s.delete_after_upload,
             upload_metered: s.upload_on_metered,
             check_updates: s.check_updates,
+            light: s.light_mode,
+            accent: s.accent as i32,
+            animations: s.animations,
         });
+        let theme = w.global::<Theme>();
+        theme.set_light(s.light_mode);
+        theme.set_accent_index(s.accent.min(7) as i32);
+        theme.set_animations(s.animations);
+        w.global::<Palette>().set_color_scheme(if s.light_mode { slint::language::ColorScheme::Light } else { slint::language::ColorScheme::Dark });
+        self.light = s.light_mode;
+        self.title_bar();
         let mb = s.bitrate_mbps as f64 * (s.replay_seconds + 1) as f64 / 8.0;
         w.set_buffer_hint(format!("Kept in memory while a game runs: about {mb:.0} MB.").into());
         self.quality = format!("{} / {} FPS", s.height.map_or("Native".into(), |h| format!("{h}p")), s.fps);
@@ -792,11 +892,12 @@ impl Ui {
                 Some(t) => format!("{} (window title contains \"{t}\")", g.exe),
                 None => g.exe.clone(),
             };
-            rows.push(GameRow { name: g.name.clone().into(), exe: exe.into(), custom, enabled });
+            rows.push(GameRow { icon: self.thumbs.game_icon(&g.name), initial: initial(&g.name).into(), name: g.name.clone().into(), exe: exe.into(), custom, enabled });
             self.game_rows.push((g.exe, custom));
         }
-        w.set_games(ModelRc::new(VecModel::from(rows)));
+        self.games_model.set_vec(rows);
 
+        self.set_game_paths(&s.game_paths);
         if self.clips_dir != s.clips_dir {
             self.clips_dir = s.clips_dir.clone();
         }
@@ -826,6 +927,9 @@ impl Ui {
             delete_after_upload: u.delete_after_upload,
             upload_on_metered: u.upload_metered,
             check_updates: u.check_updates,
+            light_mode: u.light,
+            accent: u.accent.max(0) as u32,
+            animations: u.animations,
             ..base.clone()
         }
     }
@@ -875,14 +979,16 @@ struct Choices {
 struct Grid {
     clips: RefCell<Vec<ClipInfo>>,
     columns: Cell<usize>,
-    max_rows: Option<usize>,
     thumbs: Rc<ThumbCache>,
     notify: ModelNotify,
 }
 
 impl Grid {
-    fn new(thumbs: Rc<ThumbCache>, max_rows: Option<usize>) -> Self {
-        Self { clips: RefCell::new(Vec::new()), columns: Cell::new(4), max_rows, thumbs, notify: ModelNotify::default() }
+    fn new(thumbs: Rc<ThumbCache>) -> Self {
+        Self { clips: RefCell::new(Vec::new()), columns: Cell::new(4), thumbs, notify: ModelNotify::default() }
+    }
+    fn refresh(&self) {
+        self.notify.reset();
     }
     fn set(&self, clips: Vec<ClipInfo>) {
         *self.clips.borrow_mut() = clips;
@@ -904,8 +1010,7 @@ impl Grid {
 impl Model for Grid {
     type Data = ClipRow;
     fn row_count(&self) -> usize {
-        let rows = self.clips.borrow().len().div_ceil(self.columns.get());
-        self.max_rows.map_or(rows, |m| rows.min(m))
+        self.clips.borrow().len().div_ceil(self.columns.get())
     }
     fn row_data(&self, row: usize) -> Option<ClipRow> {
         let clips = self.clips.borrow();
@@ -924,11 +1029,18 @@ struct ThumbCache {
     /// Asked for (or failed): not requested again while the window is open.
     requested: RefCell<HashSet<PathBuf>>,
     tx: mpsc::Sender<PathBuf>,
+    /// Game name → its executable, whose icon is the game's icon.
+    game_paths: RefCell<BTreeMap<String, PathBuf>>,
 }
 
 impl ThumbCache {
     fn new(tx: mpsc::Sender<PathBuf>) -> Self {
-        Self { images: RefCell::default(), tick: Cell::new(0), requested: RefCell::default(), tx }
+        Self { images: RefCell::default(), tick: Cell::new(0), requested: RefCell::default(), tx, game_paths: RefCell::default() }
+    }
+    /// The game's icon (loaded on demand), or an empty image if none is known yet.
+    fn game_icon(&self, game: &str) -> Image {
+        let path = self.game_paths.borrow().get(game).cloned();
+        path.map_or_else(Image::default, |p| self.get(&p))
     }
     fn get(&self, path: &Path) -> Image {
         self.tick.set(self.tick.get() + 1);
@@ -964,7 +1076,7 @@ fn spawn_thumbnailer() -> mpsc::Sender<PathBuf> {
         .spawn(move || {
             let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             while let Ok(path) = rx.recv() {
-                let pixels = shell_thumbnail(&path);
+                let pixels = if is_exe(&path) { shell_image(&path, (ICON_SIZE, ICON_SIZE), SIIGBF_ICONONLY, false) } else { shell_image(&path, THUMB_SIZE, SIIGBF_THUMBNAILONLY, true) };
                 let _ = slint::invoke_from_event_loop(move || with_ui(move |ui| ui.on_thumbnail(path, pixels)));
             }
         })
@@ -972,11 +1084,16 @@ fn spawn_thumbnailer() -> mpsc::Sender<PathBuf> {
     tx
 }
 
-fn shell_thumbnail(path: &Path) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+fn is_exe(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+/// A file's thumbnail or icon from the Windows shell, as RGBA. `opaque` drops alpha (video frames).
+fn shell_image(path: &Path, size: (i32, i32), flags: SIIGBF, opaque: bool) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     unsafe {
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
-        let size = windows::Win32::Foundation::SIZE { cx: THUMB_SIZE.0, cy: THUMB_SIZE.1 };
-        let bitmap: HBITMAP = factory.GetImage(size, SIIGBF_THUMBNAILONLY).ok()?;
+        let size = windows::Win32::Foundation::SIZE { cx: size.0, cy: size.1 };
+        let bitmap: HBITMAP = factory.GetImage(size, flags).ok()?;
         let mut bm = BITMAP::default();
         let ok = GetObjectW(bitmap.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _)) != 0;
         let (w, h) = (bm.bmWidth, bm.bmHeight);
@@ -999,10 +1116,12 @@ fn shell_thumbnail(path: &Path) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
             let lines = GetDIBits(dc, bitmap, 0, h as u32, Some(buf.make_mut_bytes().as_mut_ptr() as _), &mut info, DIB_RGB_COLORS);
             ReleaseDC(None, dc);
             if lines == h {
-                // BGRA → RGBA; video frames are opaque.
+                // BGRA → RGBA; video frames are opaque, icons keep their alpha.
                 for px in buf.make_mut_slice() {
                     std::mem::swap(&mut px.r, &mut px.b);
-                    px.a = 255;
+                    if opaque {
+                        px.a = 255;
+                    }
                 }
                 result = Some(buf);
             }
@@ -1019,6 +1138,8 @@ fn card(c: &ClipInfo, thumbs: &ThumbCache) -> ClipData {
         subtitle: format!("{} · {}", ago(c.created), size(c.size)).into(),
         duration: clock(c.duration.round() as u64).into(),
         thumb: thumbs.get(&c.path),
+        icon: thumbs.game_icon(&c.game),
+        initial: initial(game_label(&c.game)).into(),
     }
 }
 
@@ -1132,6 +1253,11 @@ fn track_name(i: usize, count: usize) -> &'static str {
     }
 }
 
+/// First letter of a name, for an icon placeholder.
+fn initial(name: &str) -> String {
+    name.chars().find(|c| c.is_alphanumeric()).map_or_else(|| "?".into(), |c| c.to_uppercase().collect())
+}
+
 fn game_label(game: &str) -> &str {
     if game.is_empty() { "Other" } else { game }
 }
@@ -1171,15 +1297,27 @@ fn ago(created: i64) -> String {
     }
 }
 
-fn local_date(unix: i64) -> String {
+/// Local time of day, e.g. "11:24 PM".
+fn local_time(unix: i64) -> String {
+    let Some(t) = local_systemtime(unix) else { return String::new() };
+    let h = t.wHour % 12;
+    format!("{}:{:02} {}", if h == 0 { 12 } else { h }, t.wMinute, if t.wHour < 12 { "AM" } else { "PM" })
+}
+
+fn local_systemtime(unix: i64) -> Option<SYSTEMTIME> {
     let ft = ((unix + 11_644_473_600) * 10_000_000) as u64;
     let ft = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
     let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
     unsafe {
         if FileTimeToSystemTime(&ft, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
-            return String::new();
+            return None;
         }
     }
+    Some(local)
+}
+
+fn local_date(unix: i64) -> String {
+    let Some(local) = local_systemtime(unix) else { return String::new() };
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     format!("{} {}, {}", MONTHS[(local.wMonth as usize).clamp(1, 12) - 1], local.wDay, local.wYear)
 }

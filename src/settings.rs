@@ -2,7 +2,10 @@
 //!
 //! Unknown or missing fields fall back to defaults, so old files keep working.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::{
@@ -95,6 +98,14 @@ pub struct Settings {
     pub check_updates: bool,
     /// The newest version already announced in a notification, so it is announced once.
     pub update_notified: String,
+    /// Light window theme instead of dark.
+    pub light_mode: bool,
+    /// Index into the window's accent colors (0 = yellow).
+    pub accent: u32,
+    /// Transitions and hover animations in the window.
+    pub animations: bool,
+    /// Where each game's executable was last seen (game name → .exe), for its icon.
+    pub game_paths: BTreeMap<String, PathBuf>,
 }
 
 impl Default for Settings {
@@ -124,6 +135,10 @@ impl Default for Settings {
             upload_on_metered: false,
             check_updates: true,
             update_notified: String::new(),
+            light_mode: false,
+            accent: 0,
+            animations: true,
+            game_paths: BTreeMap::new(),
         }
     }
 }

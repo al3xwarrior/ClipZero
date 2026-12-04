@@ -459,6 +459,68 @@ fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &
     }
 }
 
+/// `count` small frames spread evenly over the clip (each the keyframe at or before its time),
+/// for the editor's trim strip.
+pub fn filmstrip(path: &Path, count: usize) -> Result<Vec<Frame>> {
+    const HEIGHT: u32 = 90;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
+        let result = (|| {
+            let mut attrs = None;
+            MFCreateAttributes(&mut attrs, 1)?;
+            let attrs = attrs.unwrap();
+            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs)?;
+            let vs = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            reader.SetStreamSelection(vs, true)?;
+            let size = reader.GetNativeMediaType(vs, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            let (sw, sh) = ((size >> 32) as u32, (size as u32).max(1));
+            let w = ((sw as u64 * HEIGHT as u64 / sh as u64) as u32 & !1).max(2);
+            let mt = MFCreateMediaType()?;
+            mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+            mt.SetUINT64(&MF_MT_FRAME_SIZE, (w as u64) << 32 | HEIGHT as u64)?;
+            if reader.SetCurrentMediaType(vs, None, &mt).is_err() {
+                mt.DeleteItem(&MF_MT_FRAME_SIZE)?;
+                reader.SetCurrentMediaType(vs, None, &mt)?;
+            }
+            let current = reader.GetCurrentMediaType(vs)?;
+            let size = current.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            let (w, h) = ((size >> 32) as u32, size as u32);
+            let stride = current.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).unwrap_or(w as i32 * 4);
+            let duration = reader
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+                .map_or(0, |v| v.Anonymous.Anonymous.Anonymous.uhVal) as f64
+                / 1e7;
+
+            let mut frames = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut pos = PROPVARIANT::default();
+                (*pos.Anonymous.Anonymous).vt = VT_I8;
+                (*pos.Anonymous.Anonymous).Anonymous.hVal = (duration * (i as f64 + 0.5) / count as f64 * 1e7) as i64;
+                reader.SetCurrentPosition(&GUID::zeroed(), &pos)?;
+                loop {
+                    let (mut flags, mut sample) = (0u32, None);
+                    reader.ReadSample(vs, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+                    if let Some(s) = sample {
+                        frames.push(to_frame(&s, w, h, stride)?);
+                        break;
+                    }
+                    if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                        break;
+                    }
+                }
+            }
+            Ok(frames)
+        })();
+        let _ = MFShutdown();
+        CoUninitialize();
+        result
+    }
+}
+
 /// Copies a decoded RGB32 (BGRX) sample into an RGB frame.
 unsafe fn to_frame(sample: &IMFSample, w: u32, h: u32, stride: i32) -> Result<Frame> {
     unsafe {

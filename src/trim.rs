@@ -27,8 +27,9 @@ fn avcc_to_annexb(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Writes `[start, end)` seconds of `src` to `dst`. Returns the new clip's length in seconds.
-pub fn trim(src: &Path, dst: &Path, start: f64, end: f64) -> Result<f64, Error> {
+/// Writes `[start, end)` seconds of `src` to `dst`, with the audio tracks whose `keep` entry is
+/// not false. Returns the new clip's length in seconds.
+pub fn trim(src: &Path, dst: &Path, start: f64, end: f64, keep: &[bool]) -> Result<f64, Error> {
     let file = File::open(src)?;
     let size = file.metadata()?.len();
     let mut mp4 = Mp4Reader::read_header(BufReader::new(file), size)?;
@@ -72,7 +73,10 @@ pub fn trim(src: &Path, dst: &Path, start: f64, end: f64) -> Result<f64, Error> 
 
     let mut audio = Vec::new();
     let audio_ids: Vec<u32> = ids.iter().copied().filter(|id| mp4.tracks()[id].track_type().ok() == Some(TrackType::Audio)).collect();
-    for id in audio_ids {
+    for (i, id) in audio_ids.into_iter().enumerate() {
+        if !keep.get(i).copied().unwrap_or(true) {
+            continue;
+        }
         let (scale, n) = {
             let t = &mp4.tracks()[&id];
             if t.sample_freq_index().ok() != Some(SampleFreqIndex::Freq48000) || t.channel_config().ok() != Some(ChannelConfig::Stereo) {
@@ -136,7 +140,7 @@ mod tests {
         let dst = trimmed_name(&src);
         assert_eq!(dst.file_name().unwrap(), "clip (trimmed).mp4");
         // 1.5..3.2 s starts at the keyframe at 1.0 s and ends before 3.2 s.
-        let secs = trim(&src, &dst, 1.5, 3.2).unwrap();
+        let secs = trim(&src, &dst, 1.5, 3.2, &[]).unwrap();
         assert!((secs - 2.2).abs() < 0.05, "{secs}");
         let f = File::open(&dst).unwrap();
         let size = f.metadata().unwrap().len();
@@ -149,7 +153,14 @@ mod tests {
         assert!((100..=105).contains(&audio), "audio frames {audio}");
         assert_eq!(trimmed_name(&src).file_name().unwrap(), "clip (trimmed 2).mp4");
 
-        assert!(trim(&src, &dir.join("x.mp4"), 5.0, 6.0).is_err(), "a range past the end has no frames");
+        assert!(trim(&src, &dir.join("x.mp4"), 5.0, 6.0, &[]).is_err(), "a range past the end has no frames");
+
+        // Dropping the second audio track (e.g. the microphone).
+        let mono = dir.join("one track.mp4");
+        trim(&src, &mono, 1.5, 3.2, &[true, false]).unwrap();
+        let f = File::open(&mono).unwrap();
+        let size = f.metadata().unwrap().len();
+        assert_eq!(Mp4Reader::read_header(BufReader::new(f), size).unwrap().tracks().len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

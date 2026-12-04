@@ -1,4 +1,4 @@
-import { Theme, Icons, Icon, IconButton } from "widgets.slint";
+import { Theme, Icons, Icon, IconButton, GameIcon, PopupPanel } from "widgets.slint";
 import { ListView } from "std-widgets.slint";
 
 export struct ClipData {
@@ -7,6 +7,9 @@ export struct ClipData {
     subtitle: string,
     duration: string,
     thumb: image,
+    // The game's icon, or its first letter when there is none.
+    icon: image,
+    initial: string,
 }
 
 export struct ClipRow {
@@ -25,14 +28,15 @@ export global ClipActions {
     callback delete(string);
 }
 
-component MenuItem inherits Rectangle {
+export component MenuItem inherits Rectangle {
     in property <string> text;
     in property <string> icon;
     in property <bool> danger;
     callback clicked();
     height: 32px;
     border-radius: 5px;
-    background: touch.has-hover ? #ffffff12 : transparent;
+    background: touch.has-hover ? Theme.hover : transparent;
+    animate background { duration: Theme.fast; }
     accessible-role: button;
     accessible-label: text;
     accessible-action-default => { clicked(); }
@@ -53,7 +57,8 @@ export component ClipCard inherits Rectangle {
     border-radius: Theme.radius;
     background: touch.has-hover ? Theme.card-hover : Theme.card;
     border-width: 1px;
-    border-color: Theme.border;
+    border-color: touch.has-hover ? Theme.accent : Theme.border;
+    animate background, border-color { duration: Theme.fast; }
     accessible-role: button;
     accessible-label: data.title + ", " + data.duration + ", " + data.subtitle;
     accessible-action-default => { ClipActions.play(data.path); }
@@ -67,7 +72,16 @@ export component ClipCard inherits Rectangle {
         border-top-left-radius: Theme.radius;
         border-top-right-radius: Theme.radius;
         background: #0c0c0c;
-        Image { width: 100%; height: 100%; source: root.data.thumb; image-fit: cover; }
+        Image {
+            source: root.data.thumb;
+            image-fit: cover;
+            // Slight zoom on hover.
+            width: touch.has-hover ? parent.width * 1.04 : parent.width;
+            height: touch.has-hover ? parent.height * 1.04 : parent.height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            animate width, height { duration: Theme.slow; easing: ease-out; }
+        }
         Rectangle {
             x: 10px;
             y: parent.height - 38px;
@@ -75,7 +89,8 @@ export component ClipCard inherits Rectangle {
             height: 28px;
             border-radius: 14px;
             background: touch.has-hover ? Theme.accent : #000000a0;
-            Icon { d: Icons.play; filled: true; width: 16px; height: 16px; color: touch.has-hover ? Theme.on-accent : white; }
+            animate background { duration: Theme.fast; }
+            Icon { d: Icons.play-solid; width: 14px; height: 14px; color: touch.has-hover ? Theme.on-accent : white; }
         }
         Rectangle {
             x: parent.width - self.width - 10px;
@@ -92,6 +107,8 @@ export component ClipCard inherits Rectangle {
         height: 62px;
         padding-left: 12px;
         padding-right: 6px;
+        spacing: 10px;
+        GameIcon { y: (parent.height - self.height) / 2; icon: root.data.icon; initial: root.data.initial; }
         VerticalLayout {
             alignment: center;
             spacing: 2px;
@@ -102,7 +119,6 @@ export component ClipCard inherits Rectangle {
         more := IconButton {
             y: (parent.height - self.height) / 2;
             icon: Icons.more;
-            filled: true;
             label: "Clip actions";
             clicked => { menu.show(); }
         }
@@ -111,18 +127,12 @@ export component ClipCard inherits Rectangle {
         x: root.width - 216px;
         y: root.height - 14px;
         width: 212px;
-        Rectangle {
-            background: #202020;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: Theme.border;
-            drop-shadow-blur: 12px;
-            drop-shadow-color: #00000080;
+        PopupPanel {
             VerticalLayout {
                 padding: 4px;
                 MenuItem { text: "Play"; icon: Icons.play; clicked => { ClipActions.play(root.data.path); menu.close(); } }
                 MenuItem { text: "Open in default player"; icon: Icons.open; clicked => { ClipActions.open(root.data.path); menu.close(); } }
-                MenuItem { text: "Upload"; icon: Icons.cloud; clicked => { ClipActions.upload(root.data.path); menu.close(); } }
+                MenuItem { text: "Upload"; icon: Icons.upload; clicked => { ClipActions.upload(root.data.path); menu.close(); } }
                 MenuItem { text: "Show in folder"; icon: Icons.folder; clicked => { ClipActions.show-in-folder(root.data.path); menu.close(); } }
                 MenuItem { text: "Rename…"; icon: Icons.pencil; clicked => { root.request-rename(root.data); menu.close(); } }
                 MenuItem { text: "Move to Recycle Bin"; icon: Icons.trash; danger: true; clicked => { ClipActions.delete(root.data.path); menu.close(); } }

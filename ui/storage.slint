@@ -51,7 +51,7 @@ export component Bar inherits Rectangle {
     in property <float> fraction;
     height: 10px;
     border-radius: 5px;
-    background: #2c2c2c;
+    background: Theme.track;
     Rectangle {
         x: 0;
         width: parent.width * clamp(root.fraction, 0, 1);
@@ -107,7 +107,7 @@ component ProviderItem inherits HorizontalLayout {
         height: 36px;
         border-radius: 8px;
         background: Theme.accent-dim;
-        Icon { d: root.item.drive ? Icons.layers : Icons.cloud; color: Theme.accent; }
+        Icon { d: root.item.drive ? Icons.layers : Icons.cloud; color: Theme.accent-text; }
     }
     VerticalLayout {
         alignment: center;
@@ -229,7 +229,7 @@ export component StoragePage inherits ScrollView {
                     CardTitle { text: "Uploads"; icon: Icons.layers; horizontal-stretch: 1; }
                     if root.uploads.length > 0: Button { text: "Clear finished"; clicked => { root.uploads-clear(); } }
                 }
-                if root.uploads-hint != "": Text { text: root.uploads-hint; color: Theme.accent; font-size: 12.5px; wrap: word-wrap; }
+                if root.uploads-hint != "": Text { text: root.uploads-hint; color: Theme.accent-text; font-size: 12.5px; wrap: word-wrap; }
                 if root.uploads.length == 0: Text { text: "Nothing uploaded yet. Use Upload in a clip's menu, or turn on automatic uploads."; color: Theme.muted; font-size: 12.5px; wrap: word-wrap; }
                 for u in root.uploads: UploadItem {
                     item: u;
@@ -283,11 +283,11 @@ export component ProviderDialog inherits Rectangle {
         width: min(560px, root.width - 40px);
         height: min(box.preferred-height, root.height - 40px);
         border-radius: 12px;
-        background: #1c1c1c;
+        background: Theme.popup;
         border-width: 1px;
         border-color: Theme.border;
         drop-shadow-blur: 24px;
-        drop-shadow-color: #000000b0;
+        drop-shadow-color: Theme.shadow;
         box := VerticalLayout {
             padding: 22px;
             spacing: 12px;
