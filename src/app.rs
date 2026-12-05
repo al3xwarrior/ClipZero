@@ -14,7 +14,8 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicIsize, Ordering},
+        OnceLock,
+        atomic::{AtomicBool, AtomicIsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -117,6 +118,64 @@ fn main_hwnd() -> HWND {
     HWND(MAIN_HWND.load(Ordering::Relaxed) as _)
 }
 
+/// The clip-saved sound: two short rising notes, made here so it plays even with Windows sounds off.
+fn chime() {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    static WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    let wav = WAV.get_or_init(chime_wav);
+    unsafe {
+        let _ = PlaySoundW(PCWSTR(wav.as_ptr() as _), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    }
+}
+
+/// The chime as a WAV file (22 kHz, 16-bit mono).
+fn chime_wav() -> Vec<u8> {
+    {
+        const RATE: u32 = 22_050;
+        let mut pcm: Vec<i16> = Vec::new();
+        for (freq, ms) in [(1046.5f32, 70u32), (1568.0, 120)] {
+            let n = RATE * ms / 1000;
+            for i in 0..n {
+                let t = i as f32 / RATE as f32;
+                // 4 ms fade-in, then an exponential fade-out: no clicks.
+                let env = (t / 0.004).min(1.0) * (-t * 28.0).exp();
+                pcm.push(((t * freq * std::f32::consts::TAU).sin() * env * 0.22 * i16::MAX as f32) as i16);
+            }
+        }
+        let data = (pcm.len() * 2) as u32;
+        let mut w = Vec::with_capacity(44 + data as usize);
+        for (tag, v) in [(&b"RIFF"[..], 36 + data), (b"WAVE", u32::MAX), (b"fmt ", 16)] {
+            w.extend_from_slice(tag);
+            if v != u32::MAX {
+                w.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        w.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        w.extend_from_slice(&1u16.to_le_bytes()); // mono
+        w.extend_from_slice(&RATE.to_le_bytes());
+        w.extend_from_slice(&(RATE * 2).to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&data.to_le_bytes());
+        w.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
+        w
+    }
+}
+
+#[cfg(test)]
+mod chime_tests {
+    #[test]
+    fn chime_is_a_valid_wav() {
+        let w = super::chime_wav();
+        let u32_at = |i: usize| u32::from_le_bytes(w[i..i + 4].try_into().unwrap());
+        assert_eq!((&w[0..4], &w[8..16], &w[36..40]), (&b"RIFF"[..], &b"WAVEfmt "[..], &b"data"[..]));
+        assert_eq!(u32_at(4) as usize, w.len() - 8);
+        assert_eq!(u32_at(40) as usize, w.len() - 44);
+        assert_eq!((u32_at(16), u32_at(24)), (16, 22_050));
+    }
+}
+
 /// Posts a message carrying a boxed payload to the main window; the receiver
 /// reclaims the box. If posting fails the payload is freed here.
 fn post_boxed<T>(msg: u32, payload: T) {
@@ -181,6 +240,11 @@ pub(crate) struct App {
     /// The last notification announced an update, so clicking it opens Settings.
     update_toast: std::cell::Cell<bool>,
     update_timer: slint::Timer,
+    /// Hides the tray notification after a few seconds, even if it was hovered or clicked.
+    notify_timer: slint::Timer,
+    /// (window, tries): a foreground window that was not (yet) recordable is checked again.
+    recheck: (isize, u32),
+    recheck_timer: slint::Timer,
 }
 
 /// Runs the background app until the user exits it. Returns the process exit code.
@@ -288,9 +352,13 @@ unsafe fn create_app() -> windows::core::Result<()> {
             update_busy: false,
             update_toast: Default::default(),
             update_timer: slint::Timer::default(),
+            notify_timer: slint::Timer::default(),
+            recheck: (0, 0),
+            recheck_timer: slint::Timer::default(),
         };
         app.add_tray_icon();
         app.apply_settings();
+        app.cleanup_storage();
         log(format!("ClipZero {} started; settings: {}", env!("CARGO_PKG_VERSION"), Settings::path().display()));
         if let Some(e) = settings_error {
             log(&e);
@@ -372,9 +440,11 @@ fn sanitize(name: &str) -> String {
 }
 
 pub(crate) fn open_in_explorer(path: &Path, select: bool) {
+    use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("explorer.exe");
     if select {
-        cmd.arg(format!("/select,{}", path.display()));
+        // Explorer needs the quotes around the path only: std would quote the whole "/select,…" argument.
+        cmd.raw_arg(format!("/select,\"{}\"", path.display()));
     } else {
         cmd.arg(path);
     }
@@ -473,7 +543,11 @@ impl App {
             return;
         }
         let dir_changed = new.clips_dir != self.settings.clips_dir;
+        let cleanup_changed = dir_changed || (new.cleanup_gb, new.cleanup_days) != (self.settings.cleanup_gb, self.settings.cleanup_days);
         self.settings = new;
+        if cleanup_changed {
+            self.cleanup_storage();
+        }
         if let Err(e) = self.settings.save() {
             log(format!("could not save settings: {e}"));
             self.notify("Could not save settings", &e.to_string(), true);
@@ -498,6 +572,49 @@ impl App {
         if self.rec.is_none() {
             self.on_foreground(unsafe { GetForegroundWindow() });
         }
+    }
+
+    /// Storage cleanup (Storage page): moves old clips to the Recycle Bin on a worker thread.
+    fn cleanup_storage(&self) {
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        // Asked again while running (new limits, another clip): runs once more afterwards.
+        static AGAIN: AtomicBool = AtomicBool::new(false);
+        let s = &self.settings;
+        let (max_bytes, max_age) = (s.cleanup_gb as u64 * 1_000_000_000, s.cleanup_days as i64 * 86_400);
+        if max_bytes == 0 && max_age == 0 {
+            return;
+        }
+        if RUNNING.swap(true, Ordering::AcqRel) {
+            AGAIN.store(true, Ordering::Release);
+            return;
+        }
+        let dir = s.clips_dir.clone();
+        std::thread::spawn(move || {
+            let result = crate::library::cleanup(&app_dir().join("library.db"), &dir, max_bytes, max_age);
+            RUNNING.store(false, Ordering::Release);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(move |a| {
+                    if AGAIN.swap(false, Ordering::AcqRel) {
+                        a.cleanup_storage();
+                    }
+                    match result {
+                    Ok(removed) if !removed.is_empty() => {
+                        log(format!("storage cleanup moved {} clips to the Recycle Bin", removed.len()));
+                        let text = format!("Moved {} old clip{} to the Recycle Bin.", removed.len(), if removed.len() == 1 { "" } else { "s" });
+                        match &a.ui {
+                            Some(ui) => {
+                                ui.sync();
+                                ui.toast(&format!("Storage cleanup: {text}"));
+                            }
+                            None => a.notify("Storage cleanup", &text, false),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => log(format!("storage cleanup failed: {e}")),
+                    }
+                })
+            });
+        });
     }
 
     /// A game is being recorded.
@@ -543,6 +660,30 @@ impl App {
         if self.paused || !self.settings.detect_games || hwnd.is_invalid() {
             return;
         }
+        self.match_foreground(hwnd);
+        // A game's window often comes to the front before it is recordable: still hidden or
+        // tiny, or (Java games) before its title is set. No further foreground event follows
+        // while it stays in front, so look again a few times. Bounded: 5 checks, 2 s apart.
+        if self.rec.is_none() {
+            let h = hwnd.0 as isize;
+            if self.recheck.0 != h {
+                self.recheck = (h, 0);
+            }
+            if self.recheck.1 < 5 {
+                self.recheck.1 += 1;
+                self.recheck_timer.start(slint::TimerMode::SingleShot, Duration::from_secs(2), move || {
+                    with_app(move |a| {
+                        let fg = unsafe { GetForegroundWindow() };
+                        if fg.0 as isize == h {
+                            a.on_foreground(fg);
+                        }
+                    })
+                });
+            }
+        }
+    }
+
+    fn match_foreground(&mut self, hwnd: HWND) {
         let Some((game, pid)) = self.detector.match_window(hwnd) else { return };
         if let Some(r) = &self.rec {
             if r.pid != pid || r.hwnd == hwnd.0 as isize {
@@ -650,6 +791,12 @@ impl App {
             SessionEvent::Started { encoder, width, height } => log(format!("{}: {encoder}, {width}x{height}", r.game.name)),
             SessionEvent::Stats(s) => log(format!("stats: {s}")),
             SessionEvent::Warning(w) => log(format!("warning: {w}")),
+            SessionEvent::Notice(title, text) => {
+                self.notify(&title, &text, true);
+                if let Some(ui) = &self.ui {
+                    ui.toast(&text);
+                }
+            }
             SessionEvent::CaptureClosed => {
                 log(format!("{}: captured window closed", r.game.name));
                 // If the game moved to a new window that is already in front, follow it.
@@ -714,7 +861,11 @@ impl App {
                     self.prepare_share(&c.path);
                 }
                 self.last_clip = Some(c.path);
+                if self.settings.save_sound {
+                    chime();
+                }
                 self.notify("Clip saved", &body, false);
+                self.cleanup_storage();
                 if let Some(ui) = &self.ui {
                     ui.sync();
                     ui.toast(&format!("Clip saved: {} · {:.0} s", c.game, c.seconds));
@@ -968,6 +1119,14 @@ impl App {
         nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND;
         nid.hBalloonIcon = self.large_icon;
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+        // Windows keeps a hovered or clicked notification on screen; an empty one removes it.
+        let hwnd = self.hwnd.0 as isize;
+        let secs = if important { 10 } else { 5 };
+        self.notify_timer.start(slint::TimerMode::SingleShot, Duration::from_secs(secs), move || {
+            let mut nid = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: HWND(hwnd as _), uID: 1, uFlags: NIF_INFO, ..Default::default() };
+            nid.szInfo[0] = 0;
+            let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+        });
     }
 
     fn shutdown(mut self) {

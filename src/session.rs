@@ -65,6 +65,8 @@ pub enum SessionEvent {
     Started { encoder: String, width: u32, height: u32 },
     Stats(String),
     Warning(String),
+    /// A problem the user should hear about: (title, text).
+    Notice(String, String),
     /// The video pipeline stopped; the session is dead.
     Failed(String),
     /// The captured window/monitor went away.

@@ -28,7 +28,7 @@ use windows::{
             Threading::{CreateEventW, WaitForSingleObject},
         },
     },
-    core::{GUID, Result},
+    core::{GUID, Interface, Result},
 };
 
 use crate::{
@@ -94,6 +94,11 @@ pub fn spawn(source: Source, device: Option<String>, track: usize, t0: i64, repl
                     let msg = e.message().to_string();
                     if msg != last_error {
                         warn(format!("{msg} (retrying; recording silence meanwhile)"));
+                        if source == Source::Microphone
+                            && let Some(why) = mic_problem(&e, device.as_deref())
+                        {
+                            events(SessionEvent::Notice("Microphone not recording".into(), why));
+                        }
                         last_error = msg;
                     }
                 }
@@ -181,6 +186,88 @@ fn capture_device(source: Source, chosen: Option<&str>, feeder: &mut Feeder, sto
         }
         Ok(())
     }
+}
+
+/// A user-facing explanation for a microphone that cannot be opened, if there is one.
+pub fn mic_problem(e: &windows::core::Error, device: Option<&str>) -> Option<String> {
+    if e.code() == AUDCLNT_E_DEVICE_IN_USE || e.code() == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED {
+        let users = mic_users(device);
+        let who = if users.is_empty() { "another app".to_string() } else { users.join(", ") };
+        Some(format!("Your microphone is taken over by {who}. It records again once {who} is closed (or turn off \"Allow applications to take exclusive control\" for the microphone in Windows sound settings)."))
+    } else if e.code() == windows::Win32::Foundation::E_ACCESSDENIED {
+        Some("Windows blocks microphone access. Turn on Settings › Privacy & security › Microphone › Let desktop apps access your microphone.".into())
+    } else {
+        None
+    }
+}
+
+/// Names of other programs with an active session on the microphone (e.g. "Medal").
+pub fn mic_users(device: Option<&str>) -> Vec<String> {
+    let find = || -> Result<Vec<String>> {
+        unsafe {
+            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = match device {
+                Some(id) => enumerator.GetDevice(&windows::core::HSTRING::from(id))?,
+                None => enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)?,
+            };
+            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+            let sessions = manager.GetSessionEnumerator()?;
+            let mut names = Vec::new();
+            for i in 0..sessions.GetCount()? {
+                let Ok(control) = sessions.GetSession(i).and_then(|s| s.cast::<IAudioSessionControl2>()) else { continue };
+                let pid = control.GetProcessId().unwrap_or(0);
+                if pid == 0 || pid == std::process::id() || control.GetState() != Ok(AudioSessionStateActive) {
+                    continue;
+                }
+                if let Some(path) = crate::games::process_path(pid) {
+                    let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+            Ok(names)
+        }
+    };
+    find().unwrap_or_default()
+}
+
+/// Microphone test: reports the input level (peak, 0..1) about 20 times a second until
+/// `stop`. Returns why the microphone could not be opened, if it could not.
+pub fn meter(device: Option<String>, stop: Arc<AtomicBool>, level: impl Fn(f32)) -> std::result::Result<(), String> {
+    let run = || -> Result<()> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = match device.as_deref() {
+                Some(id) => enumerator.GetDevice(&windows::core::HSTRING::from(id))?,
+                None => enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)?,
+            };
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let format = WAVEFORMATEX { wFormatTag: WAVE_FORMAT_PCM as u16, nChannels: CHANNELS as u16, nSamplesPerSec: AUDIO_RATE, nAvgBytesPerSec: AUDIO_RATE * 4, nBlockAlign: 4, wBitsPerSample: 16, cbSize: 0 };
+            let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)?;
+            let capture: IAudioCaptureClient = client.GetService()?;
+            client.Start()?;
+            let _stop_guard = StopClient(&client);
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+                let mut peak = 0i32;
+                while capture.GetNextPacketSize()? > 0 {
+                    let (mut data, mut frames, mut buf_flags) = (std::ptr::null_mut(), 0u32, 0u32);
+                    capture.GetBuffer(&mut data, &mut frames, &mut buf_flags, None, None)?;
+                    if buf_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 == 0 && !data.is_null() {
+                        let pcm = std::slice::from_raw_parts(data as *const i16, frames as usize * CHANNELS);
+                        peak = pcm.iter().fold(peak, |m, s| m.max((*s as i32).abs()));
+                    }
+                    capture.ReleaseBuffer(frames)?;
+                }
+                level(peak as f32 / 32768.0);
+            }
+            Ok(())
+        }
+    };
+    run().map_err(|e| mic_problem(&e, device.as_deref()).unwrap_or_else(|| format!("Can't open the microphone: {}", e.message())))
 }
 
 struct OwnedHandle(HANDLE);

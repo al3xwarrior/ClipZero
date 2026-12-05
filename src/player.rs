@@ -129,6 +129,9 @@ impl Track {
 
 struct Output {
     client: IAudioClient,
+    /// The device position: what has actually been played, unlike written minus queued,
+    /// which runs ahead by the output latency (large on Bluetooth) and put video ahead of audio.
+    clock: Option<(IAudioClock, u64)>,
     render: IAudioRenderClient,
     size: u32,
     written: i64,
@@ -151,13 +154,19 @@ impl Output {
             };
             let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)?;
-            Ok(Self { size: client.GetBufferSize()?, render: client.GetService()?, client, written: 0, started: false })
+            let clock = client.GetService::<IAudioClock>().ok().and_then(|c| c.GetFrequency().ok().filter(|&f| f > 0).map(|f| (c, f)));
+            Ok(Self { size: client.GetBufferSize()?, render: client.GetService()?, clock, client, written: 0, started: false })
         }
     }
 
     /// Frames played since the last reset.
     fn played(&self) -> i64 {
-        self.written - unsafe { self.client.GetCurrentPadding() }.unwrap_or(0) as i64
+        let queued = self.written - unsafe { self.client.GetCurrentPadding() }.unwrap_or(0) as i64;
+        let mut pos = 0u64;
+        match &self.clock {
+            Some((c, freq)) if unsafe { c.GetPosition(&mut pos, None) }.is_ok() => ((pos as u128 * AUDIO_RATE as u128 / *freq as u128) as i64).min(queued),
+            _ => queued,
+        }
     }
 
     /// Mixes enabled tracks into the device until `DEVICE_AHEAD` is queued.
@@ -213,6 +222,35 @@ struct Clock {
     base: f64,
     since: Option<Instant>,
     audio: bool,
+}
+
+/// The audio device reports its position in steps (10 ms, and 20 to 100 ms on Bluetooth), and
+/// showing frames by those steps makes video judder. This runs on the wall clock between steps,
+/// pulled toward each new device position and snapped to it when they drift too far apart.
+#[derive(Default)]
+struct Smooth {
+    /// The last device position seen; None after a reset.
+    last: Option<f64>,
+    /// (when, position): None until the device first moves, so a device still starting holds the video.
+    anchor: Option<(Instant, f64)>,
+}
+
+impl Smooth {
+    fn at(&mut self, device: f64, now: Instant) -> f64 {
+        let run = |a: (Instant, f64)| a.1 + now.saturating_duration_since(a.0).as_secs_f64();
+        if self.last != Some(device) {
+            if self.last.is_some() {
+                let t = match self.anchor.map(run) {
+                    Some(w) if (device - w).abs() < 0.1 => w + (device - w) * 0.25,
+                    _ => device,
+                };
+                self.anchor = Some((now, t));
+            }
+            self.last = Some(device);
+        }
+        // Capped so a device that stalls (a Bluetooth hiccup) holds the video too.
+        self.anchor.map_or(device, |a| run(a).min(device + 0.15))
+    }
 }
 
 fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &Slot) -> Result<()> {
@@ -307,14 +345,15 @@ fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &
         let mut seek_to: Option<f64> = Some(0.0);
         let mut last_report = Instant::now() - Duration::from_secs(1);
         let mut reported = (f64::NAN, false);
+        let mut smooth = Smooth::default();
 
         loop {
-            let now = |clock: &Clock, out: &Option<Output>| match out {
-                Some(o) if clock.audio => clock.base + o.played() as f64 / AUDIO_RATE as f64,
+            let now = |clock: &Clock, out: &Option<Output>, smooth: &mut Smooth| match out {
+                Some(o) if clock.audio => clock.base + smooth.at(o.played() as f64 / AUDIO_RATE as f64, Instant::now()),
                 _ => clock.base + clock.since.map_or(0.0, |s| s.elapsed().as_secs_f64()),
             };
             let wait = match (playing, frames.front()) {
-                (true, Some((t, _))) => ((t - now(&clock, &out)) * 1000.0).clamp(1.0, 10.0) as u64,
+                (true, Some((t, _))) => ((t - now(&clock, &out, &mut smooth)) * 1000.0).clamp(1.0, 10.0) as u64,
                 (true, None) => 2,
                 (false, _) => 50,
             };
@@ -331,7 +370,7 @@ fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &
                 match c {
                     Command::Play if !playing => {
                         playing = true;
-                        if video_eos && frames.is_empty() && seek_to.is_none() && now(&clock, &out) >= duration - 0.05 {
+                        if video_eos && frames.is_empty() && seek_to.is_none() && now(&clock, &out, &mut smooth) >= duration - 0.05 {
                             seek_to = Some(0.0); // replay from the start
                         } else {
                             clock.since = Some(Instant::now());
@@ -341,8 +380,11 @@ fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &
                         playing = false;
                         match &mut out {
                             // Audio queued in the device stays there; resuming continues from it.
-                            Some(o) if clock.audio => o.pause(),
-                            _ => clock = Clock { base: now(&clock, &out), since: None, audio: false },
+                            Some(o) if clock.audio => {
+                                o.pause();
+                                smooth = Smooth::default(); // the device stops; so must the extrapolation
+                            }
+                            _ => clock = Clock { base: now(&clock, &out, &mut smooth), since: None, audio: false },
                         }
                     }
                     Command::Seek(t) if Some(i) == last_seek => seek_to = Some(t.clamp(0.0, duration.max(0.0))),
@@ -363,6 +405,7 @@ fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &
                 frames.clear();
                 video_eos = false;
                 clock = Clock { base: t, since: playing.then(Instant::now), audio: out.is_some() };
+                smooth = Smooth::default();
                 let at = (t * AUDIO_RATE as f64) as i64;
                 for tr in &mut tracks {
                     tr.pcm.clear();
@@ -431,7 +474,7 @@ fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &
                 if let Some(o) = &mut out {
                     o.fill(&mut tracks)?;
                 }
-                let t = now(&clock, &out);
+                let t = now(&clock, &out, &mut smooth);
                 let mut due = None;
                 while frames.front().is_some_and(|(pts, _)| *pts <= t) {
                     due = frames.pop_front();
@@ -452,7 +495,7 @@ fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &
                 }
             }
 
-            let t = now(&clock, &out);
+            let t = now(&clock, &out, &mut smooth);
             if (t, playing) != reported && (last_report.elapsed() > Duration::from_millis(100) || playing != reported.1) {
                 sink(Event::Position { secs: t, playing });
                 reported = (t, playing);
@@ -638,6 +681,25 @@ mod tests {
         assert_eq!(t.pcm[20], 0);
         t.push(212, &[3; 4]); // contiguous
         assert_eq!(t.frames(), 114);
+    }
+
+    #[test]
+    fn smooths_a_stepping_device_clock() {
+        let (start, mut s) = (Instant::now(), Smooth::default());
+        let mut prev = 0.0;
+        for ms in 0..2000u64 {
+            // The device position updates every 40 ms (Bluetooth-like); the video should still move every ms.
+            let device = (ms / 40 * 40) as f64 / 1000.0;
+            let t = s.at(device, start + Duration::from_millis(ms));
+            let truth = ms as f64 / 1000.0;
+            if ms > 100 {
+                assert!((t - prev) < 0.003 && t >= prev - 0.003, "jump at {ms}: {prev} -> {t}");
+                assert!((t - truth).abs() < 0.05, "off at {ms}: {t} vs {truth}");
+            }
+            prev = t;
+        }
+        // A stalled device holds the video within 150 ms.
+        assert!(s.at(1.96, start + Duration::from_millis(3000)) <= 1.96 + 0.15);
     }
 
     /// Plays a real recording: `cargo test --lib player -- --ignored`, with CLIPZERO_TEST_CLIP set to an .mp4.

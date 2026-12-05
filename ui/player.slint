@@ -236,6 +236,7 @@ export component PlayerPage inherits FocusScope {
     callback save-trim(float, float, bool);
     callback open-external();
     callback show-in-folder();
+    callback copy();
     callback delete();
     callback upload();
     callback share();
@@ -250,6 +251,10 @@ export component PlayerPage inherits FocusScope {
     in property <bool> covered;
     changed covered => { if (!self.covered) { self.focus(); } }
     property <bool> valid: hi - lo >= 0.5 && !saving;
+    property <bool> trimmed: trim-start >= 0 || trim-end >= 0;
+    // Where the actions menu opens (set when it is opened).
+    property <length> menu-x;
+    property <length> menu-y;
 
     function set-start(t: float) {
         trim-start = clamp(t, 0, hi - 0.5);
@@ -293,6 +298,7 @@ export component PlayerPage inherits FocusScope {
                 y: (parent.height - self.height) / 2;
                 icon: Icons.back;
                 label: "Back";
+                tooltip: "Back to your clips (Esc)";
                 clicked => { root.close(); }
             }
             VerticalLayout {
@@ -305,21 +311,8 @@ export component PlayerPage inherits FocusScope {
                 y: (parent.height - self.height) / 2;
                 icon: Icons.more;
                 label: "More actions";
-                clicked => { menu.show(); }
-            }
-            menu := PopupWindow {
-                x: more.x + more.width - 220px;
-                y: more.y + more.height + 4px;
-                width: 220px;
-                PopupPanel {
-                    VerticalLayout {
-                        padding: 4px;
-                        MenuItem { text: "Compress & Share"; icon: Icons.share; clicked => { root.share(); menu.close(); } }
-                        MenuItem { text: "Open in default player"; icon: Icons.open; clicked => { root.open-external(); menu.close(); } }
-                        MenuItem { text: "Show in folder"; icon: Icons.folder; clicked => { root.show-in-folder(); menu.close(); } }
-                        MenuItem { text: "Move to Recycle Bin"; icon: Icons.trash; danger: true; clicked => { root.delete(); menu.close(); } }
-                    }
-                }
+                tooltip: "More actions (or right-click the video)";
+                clicked => { root.menu-x = self.absolute-position.x - root.absolute-position.x + self.width - 220px; root.menu-y = self.absolute-position.y - root.absolute-position.y + self.height + 4px; menu.show(); }
             }
         }
         HorizontalLayout {
@@ -352,6 +345,13 @@ export component PlayerPage inherits FocusScope {
                             video-touch := TouchArea {
                                 clicked => { root.focus(); root.toggle(); }
                                 double-clicked => { root.theater = !root.theater; }
+                                pointer-event(e) => {
+                                    if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up && !root.theater) {
+                                        root.menu-x = clamp(self.absolute-position.x - root.absolute-position.x + self.mouse-x, 0, root.width - 220px);
+                                        root.menu-y = self.absolute-position.y - root.absolute-position.y + self.mouse-y;
+                                        menu.show();
+                                    }
+                                }
                             }
                             Rectangle {
                                 width: 60px;
@@ -383,6 +383,7 @@ export component PlayerPage inherits FocusScope {
                                     icon: root.playing ? Icons.pause : Icons.play;
                                     icon-color: Theme.text;
                                     label: root.playing ? "Pause" : "Play";
+                                    tooltip: root.playing ? "Pause (Space)" : "Play (Space)";
                                     clicked => { root.focus(); root.toggle(); }
                                 }
                                 Text {
@@ -397,6 +398,7 @@ export component PlayerPage inherits FocusScope {
                                     icon: root.muted ? Icons.close : Icons.speaker;
                                     icon-color: Theme.text;
                                     label: root.muted ? "Unmute" : "Mute";
+                                    tooltip: root.muted ? "Unmute (M)" : "Mute (M)";
                                     clicked => { root.muted = !root.muted; root.mute-toggled(root.muted); root.focus(); }
                                 }
                                 IconButton {
@@ -405,6 +407,7 @@ export component PlayerPage inherits FocusScope {
                                     size: 15px;
                                     icon-color: Theme.text;
                                     label: root.theater ? "Exit full screen" : "Full screen";
+                                    tooltip: root.theater ? "Exit full screen (F or Esc)" : "Full screen (F)";
                                     clicked => { root.theater = !root.theater; root.focus(); }
                                 }
                             }
@@ -454,6 +457,7 @@ export component PlayerPage inherits FocusScope {
                         height: 40px;
                         icon: Icons.scissors;
                         text: root.saving ? "Saving…" : "Trim & Save";
+                        tooltip: "Replace this clip with the selected part (the original goes to the Recycle Bin)";
                         primary: true;
                         enabled: root.valid && (root.trim-start >= 0 || root.trim-end >= 0 || root.tracks-edited);
                         clicked => { root.save-trim(root.lo, root.hi, true); }
@@ -462,7 +466,8 @@ export component PlayerPage inherits FocusScope {
                         horizontal-stretch: 1;
                         height: 40px;
                         icon: Icons.file;
-                        text: "Save Copy";
+                        text: root.trimmed ? "Save as New Clip" : "Duplicate Clip";
+                        tooltip: root.trimmed ? "Keep this clip as it is and save the selected part as a separate clip" : "Save a second copy of this clip (with the audio tracks chosen below)";
                         enabled: root.valid;
                         clicked => { root.save-trim(root.lo, root.hi, false); }
                     }
@@ -471,6 +476,7 @@ export component PlayerPage inherits FocusScope {
                         height: 40px;
                         icon: Icons.share;
                         text: "Share";
+                        tooltip: "Compress the selected part so it fits Discord, then copy it to paste anywhere";
                         enabled: root.valid;
                         clicked => { root.share(); }
                     }
@@ -479,6 +485,7 @@ export component PlayerPage inherits FocusScope {
                         height: 40px;
                         icon: Icons.upload;
                         text: "Upload";
+                        tooltip: "Upload this clip to your cloud storage (set it up on the Storage page)";
                         clicked => { root.upload(); }
                     }
                 }
@@ -502,6 +509,22 @@ export component PlayerPage inherits FocusScope {
                         wrap: word-wrap;
                     }
                 }
+            }
+        }
+    }
+
+    menu := PopupWindow {
+        x: root.menu-x;
+        y: root.menu-y;
+        width: 220px;
+        PopupPanel {
+            VerticalLayout {
+                padding: 4px;
+                MenuItem { text: "Compress & Share"; icon: Icons.share; clicked => { root.share(); menu.close(); } }
+                MenuItem { text: "Copy clip"; icon: Icons.file; clicked => { root.copy(); menu.close(); } }
+                MenuItem { text: "Open in default player"; icon: Icons.open; clicked => { root.open-external(); menu.close(); } }
+                MenuItem { text: "Open file location"; icon: Icons.folder; clicked => { root.show-in-folder(); menu.close(); } }
+                MenuItem { text: "Move to Recycle Bin"; icon: Icons.trash; danger: true; clicked => { root.delete(); menu.close(); } }
             }
         }
     }

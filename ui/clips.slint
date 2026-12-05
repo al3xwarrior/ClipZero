@@ -10,6 +10,9 @@ export struct ClipData {
     // The game's icon, or its first letter when there is none.
     icon: image,
     initial: string,
+    favorite: bool,
+    // Picked for a group action (Ctrl/Shift-click or the check mark).
+    selected: bool,
 }
 
 export struct ClipRow {
@@ -22,12 +25,19 @@ export global ClipActions {
     // In the default app for .mp4 files.
     callback open(string);
     callback show-in-folder(string);
+    // Puts the file on the clipboard, ready to paste into Discord, Explorer or a chat.
+    callback copy(string);
+    // Ctrl+Z: brings back the last deleted clip.
+    callback undo-delete();
     // To every enabled cloud provider.
     callback upload(string);
     // Opens the Compress & Share dialog.
     callback share(string);
     callback rename(string, string);
     callback delete(string);
+    callback toggle-favorite(string);
+    // Ctrl-click toggles one clip; Shift-click selects the range from the last one.
+    callback select(string, bool, bool);
 }
 
 export component MenuItem inherits Rectangle {
@@ -55,16 +65,43 @@ export component ClipCard inherits Rectangle {
     in property <ClipData> data;
     callback request-rename(ClipData);
     property <length> thumb-height: self.width * 9 / 16;
+    // Where the actions menu opens: under the ... button, or where the clip was right-clicked.
+    property <length> menu-x: self.width - 216px;
+    property <length> menu-y: self.height - 14px;
+    // Set by a Ctrl/Shift press, so the click that follows selects instead of playing.
+    property <bool> select-click;
+    property <bool> select-shift;
     height: thumb-height + 62px;
     border-radius: Theme.radius;
-    background: touch.has-hover ? Theme.card-hover : Theme.card;
-    border-width: 1px;
-    border-color: touch.has-hover ? Theme.accent : Theme.border;
+    background: data.selected ? Theme.accent-dim : touch.has-hover ? Theme.card-hover : Theme.card;
+    border-width: data.selected ? 2px : 1px;
+    border-color: data.selected || touch.has-hover ? Theme.accent : Theme.border;
     animate background, border-color { duration: Theme.fast; }
     accessible-role: button;
-    accessible-label: data.title + ", " + data.duration + ", " + data.subtitle;
+    accessible-label: data.title + ", " + data.duration + ", " + data.subtitle + (data.favorite ? ", starred" : "") + (data.selected ? ", selected" : "");
     accessible-action-default => { ClipActions.play(data.path); }
-    touch := TouchArea { mouse-cursor: pointer; clicked => { ClipActions.play(root.data.path); } }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if (root.select-click) {
+                root.select-click = false;
+                ClipActions.select(root.data.path, !root.select-shift, root.select-shift);
+            } else {
+                ClipActions.play(root.data.path);
+            }
+        }
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                root.select-click = e.modifiers.control || e.modifiers.shift;
+                root.select-shift = e.modifiers.shift;
+            }
+            if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
+                root.menu-x = clamp(self.mouse-x, 0, root.width - 212px);
+                root.menu-y = self.mouse-y;
+                menu.show();
+            }
+        }
+    }
     Rectangle {
         x: 0;
         y: 0;
@@ -103,6 +140,39 @@ export component ClipCard inherits Rectangle {
             background: #000000b0;
             duration := Text { text: root.data.duration; color: white; font-size: 12px; font-weight: 700; }
         }
+        // Check mark (select) and star, shown on hover or when set.
+        check := TouchArea {
+            x: 8px;
+            y: 8px;
+            width: 26px;
+            height: 26px;
+            mouse-cursor: pointer;
+            clicked => { ClipActions.select(root.data.path, true, false); }
+            Rectangle {
+                border-radius: 13px;
+                background: root.data.selected ? Theme.accent : #000000a0;
+                border-width: 1.5px;
+                border-color: root.data.selected ? Theme.accent : #ffffffc0;
+                opacity: root.data.selected || touch.has-hover || check.has-hover || star.has-hover ? 1 : 0;
+                animate opacity { duration: Theme.fast; }
+                Icon { d: Icons.check; width: 12px; height: 12px; color: root.data.selected ? Theme.on-accent : white; }
+            }
+        }
+        star := TouchArea {
+            x: parent.width - 34px;
+            y: 8px;
+            width: 26px;
+            height: 26px;
+            mouse-cursor: pointer;
+            clicked => { ClipActions.toggle-favorite(root.data.path); }
+            Rectangle {
+                border-radius: 13px;
+                background: #000000a0;
+                opacity: root.data.favorite || touch.has-hover || check.has-hover || star.has-hover ? 1 : 0;
+                animate opacity { duration: Theme.fast; }
+                Icon { d: Icons.star; width: 14px; height: 14px; color: root.data.favorite ? Theme.accent : star.has-hover ? white : #ffffffa0; }
+            }
+        }
     }
     HorizontalLayout {
         y: root.thumb-height;
@@ -123,18 +193,20 @@ export component ClipCard inherits Rectangle {
             icon: Icons.share;
             size: 16px;
             label: "Compress & Share";
+            tooltip: "Compress & Share: make a copy small enough for Discord and copy it";
             clicked => { ClipActions.share(root.data.path); }
         }
         more := IconButton {
             y: (parent.height - self.height) / 2;
             icon: Icons.more;
             label: "Clip actions";
-            clicked => { menu.show(); }
+            tooltip: "More actions (or right-click the clip)";
+            clicked => { root.menu-x = root.width - 216px; root.menu-y = root.height - 14px; menu.show(); }
         }
     }
     menu := PopupWindow {
-        x: root.width - 216px;
-        y: root.height - 14px;
+        x: root.menu-x;
+        y: root.menu-y;
         width: 212px;
         PopupPanel {
             VerticalLayout {
@@ -142,8 +214,10 @@ export component ClipCard inherits Rectangle {
                 MenuItem { text: "Play"; icon: Icons.play; clicked => { ClipActions.play(root.data.path); menu.close(); } }
                 MenuItem { text: "Open in default player"; icon: Icons.open; clicked => { ClipActions.open(root.data.path); menu.close(); } }
                 MenuItem { text: "Compress & Share"; icon: Icons.share; clicked => { ClipActions.share(root.data.path); menu.close(); } }
+                MenuItem { text: root.data.favorite ? "Remove star" : "Star"; icon: Icons.star; clicked => { ClipActions.toggle-favorite(root.data.path); menu.close(); } }
+                MenuItem { text: "Copy clip"; icon: Icons.file; clicked => { ClipActions.copy(root.data.path); menu.close(); } }
                 MenuItem { text: "Upload"; icon: Icons.upload; clicked => { ClipActions.upload(root.data.path); menu.close(); } }
-                MenuItem { text: "Show in folder"; icon: Icons.folder; clicked => { ClipActions.show-in-folder(root.data.path); menu.close(); } }
+                MenuItem { text: "Open file location"; icon: Icons.folder; clicked => { ClipActions.show-in-folder(root.data.path); menu.close(); } }
                 MenuItem { text: "Rename…"; icon: Icons.pencil; clicked => { root.request-rename(root.data); menu.close(); } }
                 MenuItem { text: "Move to Recycle Bin"; icon: Icons.trash; danger: true; clicked => { ClipActions.delete(root.data.path); menu.close(); } }
             }

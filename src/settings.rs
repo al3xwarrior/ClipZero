@@ -117,6 +117,14 @@ pub struct Settings {
     pub share_defer: bool,
     /// Days a compressed copy is kept after it was last shared.
     pub share_keep_days: u32,
+    /// Window zoom (Ctrl + and Ctrl -), 1.0 = 100%.
+    pub zoom: f32,
+    /// A short sound when a clip is saved.
+    pub save_sound: bool,
+    /// Storage cleanup: keep the clips folder under this many GB (0 = no limit).
+    pub cleanup_gb: u32,
+    /// Storage cleanup: clips older than this many days go to the Recycle Bin (0 = never).
+    pub cleanup_days: u32,
 }
 
 impl Default for Settings {
@@ -129,7 +137,7 @@ impl Default for Settings {
             encoder: "auto".into(),
             capture: CaptureMode::Window,
             system_audio: true,
-            microphone: false,
+            microphone: true,
             system_audio_device: None,
             microphone_device: None,
             hotkey: "F8".into(),
@@ -156,6 +164,10 @@ impl Default for Settings {
             share_auto: false,
             share_defer: true,
             share_keep_days: 7,
+            zoom: 1.0,
+            save_sound: true,
+            cleanup_gb: 0,
+            cleanup_days: 0,
         }
     }
 }

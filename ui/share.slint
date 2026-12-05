@@ -28,7 +28,6 @@ export component ShareDialog inherits Rectangle {
     in-out property <int> preset;
     in-out property <string> custom-mb;
     in-out property <int> mode;
-    in-out property <bool> defer;
     // Preset, mode or size changed: update the estimate.
     callback changed();
     // copy: put the file on the clipboard; otherwise save it somewhere.
@@ -130,11 +129,6 @@ export component ShareDialog inherits Rectangle {
                         current-index: root.mode;
                         selected(i) => { root.mode = i; root.changed(); }
                     }
-                }
-                if root.info.gaming && root.info.state == 0: SettingRow {
-                    label: "Wait until I stop playing";
-                    hint: "Keeps your game and its recording smooth.";
-                    Switch { y: (parent.height - self.height) / 2; label: "Wait until I stop playing"; checked: root.defer; toggled(on) => { root.defer = on; } }
                 }
                 // Progress, result or error
                 if root.busy: VerticalLayout {

@@ -34,6 +34,8 @@ pub struct ClipInfo {
     pub duration: f64,
     pub width: u32,
     pub height: u32,
+    /// Starred: shown with the starred filter and never removed by the storage cleanup.
+    pub favorite: bool,
 }
 
 pub struct Index {
@@ -57,7 +59,9 @@ impl Index {
             "CREATE TABLE IF NOT EXISTS clips (
                 path TEXT PRIMARY KEY, game TEXT NOT NULL, created INTEGER NOT NULL,
                 modified INTEGER NOT NULL, size INTEGER NOT NULL,
-                duration REAL NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL)",
+                duration REAL NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL);
+            -- Not a cache: kept when the clips table is rebuilt.
+            CREATE TABLE IF NOT EXISTS favorites (path TEXT PRIMARY KEY);",
         )?;
         Ok(Self { db })
     }
@@ -91,7 +95,7 @@ impl Index {
             tx.execute("DELETE FROM clips WHERE path = ?1", [gone])?;
         }
         tx.commit()?;
-        let mut q = self.db.prepare("SELECT path, game, created, size, duration, width, height FROM clips ORDER BY created DESC")?;
+        let mut q = self.db.prepare("SELECT c.path, game, created, size, duration, width, height, f.path IS NOT NULL FROM clips c LEFT JOIN favorites f ON f.path = c.path COLLATE NOCASE ORDER BY created DESC")?;
         let rows = q.query_map([], |r| {
             Ok(ClipInfo {
                 path: PathBuf::from(r.get::<_, String>(0)?),
@@ -101,11 +105,77 @@ impl Index {
                 duration: r.get(4)?,
                 width: r.get(5)?,
                 height: r.get(6)?,
+                favorite: r.get(7)?,
             })
         })?;
         // Only clips inside the current folder (the index may still hold another folder's clips).
         Ok(rows.filter_map(Result::ok).filter(|c| c.path.starts_with(dir)).collect())
     }
+
+    pub fn set_favorite(&mut self, paths: &[PathBuf], on: bool) -> Result<(), Error> {
+        let tx = self.db.transaction()?;
+        for p in paths {
+            let key = p.to_string_lossy();
+            if on {
+                tx.execute("INSERT OR IGNORE INTO favorites VALUES (?1)", [key.as_ref()])?;
+            } else {
+                tx.execute("DELETE FROM favorites WHERE path = ?1 COLLATE NOCASE", [key.as_ref()])?;
+            }
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// A renamed clip stays starred.
+    fn move_favorite(&self, from: &Path, to: &Path) -> Result<(), Error> {
+        self.db.execute("UPDATE OR REPLACE favorites SET path = ?2 WHERE path = ?1 COLLATE NOCASE", [from.to_string_lossy(), to.to_string_lossy()])?;
+        Ok(())
+    }
+
+    fn favorites(&self) -> Result<std::collections::HashSet<PathBuf>, Error> {
+        let mut q = self.db.prepare("SELECT path FROM favorites")?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(Result::ok).map(PathBuf::from).collect())
+    }
+}
+
+/// Storage cleanup: which clips go, given the folder's clips. Starred clips and the newest clip
+/// are always kept; then clips older than `max_age` seconds, then the oldest until the rest
+/// fit in `max_bytes`. 0 turns either rule off. Paths compare without case, as Windows does,
+/// so a clips folder picked again with other capitals still finds its starred clips.
+fn cleanup_plan(mut clips: Vec<FoundFile>, favorites: &std::collections::HashSet<PathBuf>, max_bytes: u64, max_age: i64, now: i64) -> Vec<PathBuf> {
+    clips.sort_by_key(|c| std::cmp::Reverse(c.created));
+    let mut total: u64 = clips.iter().map(|c| c.size).sum();
+    let starred: std::collections::HashSet<String> = favorites.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
+    let mut out = Vec::new();
+    // Oldest first; index 0 (the newest) is never a candidate.
+    for c in clips.iter().skip(1).rev().filter(|c| !starred.contains(&c.path.to_string_lossy().to_lowercase())) {
+        let too_old = max_age > 0 && now - c.created > max_age;
+        let too_big = max_bytes > 0 && total > max_bytes;
+        if too_old || too_big {
+            total -= c.size;
+            out.push(c.path.clone());
+        }
+    }
+    out
+}
+
+/// Moves old clips to the Recycle Bin by the storage cleanup rules (see [`cleanup_plan`]).
+/// Returns the clips removed. Opens its own connection, so it can run without the window.
+pub fn cleanup(db: &Path, dir: &Path, max_bytes: u64, max_age: i64) -> Result<Vec<PathBuf>, Error> {
+    if max_bytes == 0 && max_age == 0 {
+        return Ok(Vec::new());
+    }
+    // Without the favorites list nothing is removed: a starred clip must never go.
+    let favorites = Index::open(db)?.favorites()?;
+    let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let mut removed = Vec::new();
+    for p in cleanup_plan(find_clips(dir), &favorites, max_bytes, max_age, now) {
+        match recycle(&p) {
+            Ok(()) => removed.push(p),
+            Err(e) => crate::log::log(format!("cleanup: {}: {e}", p.display())),
+        }
+    }
+    Ok(removed)
 }
 
 struct FoundFile {
@@ -183,6 +253,58 @@ pub fn recycle(path: &Path) -> Result<(), String> {
     }
 }
 
+/// A deleted clip waits under this extra extension (hidden from the library) while it can be
+/// undone, then goes to the Recycle Bin.
+const PENDING: &str = "deleted";
+
+fn pending_path(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".");
+    p.push(PENDING);
+    p.into()
+}
+
+/// Hides a clip so the delete can still be undone. Returns the hidden file.
+pub fn stage_delete(path: &Path) -> Result<PathBuf, String> {
+    let hidden = pending_path(path);
+    std::fs::rename(path, &hidden).map_err(|e| format!("Could not delete the clip: {e}"))?;
+    Ok(hidden)
+}
+
+/// Brings back a clip hidden by [`stage_delete`].
+pub fn undo_delete(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        return Err(format!("\"{}\" already exists.", path.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    std::fs::rename(pending_path(path), path).map_err(|e| format!("Could not restore the clip: {e}"))
+}
+
+/// Moves a clip hidden by [`stage_delete`] to the Recycle Bin, under its own name when free.
+pub fn finish_delete(path: &Path) -> Result<(), String> {
+    let hidden = pending_path(path);
+    if !hidden.exists() {
+        return Ok(()); // already undone
+    }
+    if !path.exists() && std::fs::rename(&hidden, path).is_ok() {
+        return recycle(path);
+    }
+    recycle(&hidden)
+}
+
+/// Clips whose delete was never finished (ClipZero closed meanwhile), as their original paths.
+fn leftover_deletes(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for d in std::iter::once(dir.to_path_buf()).chain(std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.path().is_dir()).map(|e| e.path())) {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == PENDING) && p.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase().ends_with(".mp4")) {
+                out.push(p.with_extension(""));
+            }
+        }
+    }
+    out
+}
+
 trait EncodeWide {
     fn encode_wide_vec(&self) -> Vec<u16>;
 }
@@ -195,12 +317,20 @@ impl EncodeWide for std::ffi::OsStr {
 pub enum Command {
     Sync(PathBuf),
     Rename(PathBuf, String),
+    /// Stars (true) or unstars clips.
+    Favorite(Vec<PathBuf>, bool),
+    /// Hides the clip; it can be undone until `FinishDelete`.
     Delete(PathBuf),
+    UndoDelete(PathBuf),
+    /// Moves a deleted clip to the Recycle Bin.
+    FinishDelete(PathBuf),
 }
 
 pub enum Update {
     Clips(Vec<ClipInfo>),
     Error(String),
+    /// A clip was deleted and can still be undone.
+    Deleted(PathBuf),
 }
 
 /// The library worker thread. Dropping it ends the thread.
@@ -235,11 +365,31 @@ fn worker(db: PathBuf, rx: Receiver<Command>, on_update: impl Fn(Update)) {
         for cmd in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
             let error = match cmd {
                 Command::Sync(d) => {
+                    if d != dir {
+                        for p in leftover_deletes(&d) {
+                            let _ = finish_delete(&p);
+                        }
+                    }
                     dir = d;
                     None
                 }
-                Command::Rename(path, name) => rename(&path, &name).err(),
-                Command::Delete(path) => recycle(&path).err(),
+                Command::Rename(path, name) => match rename(&path, &name) {
+                    Ok(new) => index.move_favorite(&path, &new).err().map(|e| e.to_string()),
+                    Err(e) => Some(e),
+                },
+                Command::Favorite(paths, on) => index.set_favorite(&paths, on).err().map(|e| e.to_string()),
+                Command::Delete(path) => match stage_delete(&path) {
+                    Ok(_) => {
+                        on_update(Update::Deleted(path));
+                        None
+                    }
+                    Err(e) => Some(e),
+                },
+                Command::UndoDelete(path) => undo_delete(&path).err(),
+                Command::FinishDelete(path) => {
+                    let _ = index.set_favorite(std::slice::from_ref(&path), false);
+                    finish_delete(&path).err()
+                }
             };
             if let Some(e) = error {
                 on_update(Update::Error(e));
@@ -295,9 +445,43 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].path, renamed);
 
+        // A deleted clip is hidden, can be brought back, and is found again if never finished.
+        stage_delete(&renamed).unwrap();
+        assert!(index.sync(&clips).unwrap().is_empty());
+        assert_eq!(leftover_deletes(&clips), vec![renamed.clone()]);
+        undo_delete(&renamed).unwrap();
+        assert_eq!(index.sync(&clips).unwrap().len(), 1);
+        assert!(leftover_deletes(&clips).is_empty());
+
+        // Stars survive a rename.
+        index.set_favorite(std::slice::from_ref(&renamed), true).unwrap();
+        assert!(index.sync(&clips).unwrap()[0].favorite);
+        let starred = rename(&renamed, "starred").unwrap();
+        index.move_favorite(&renamed, &starred).unwrap();
+        assert!(index.sync(&clips).unwrap()[0].favorite);
+        let renamed = rename(&starred, "my_ clip").unwrap();
+        index.move_favorite(&starred, &renamed).unwrap();
+
         // Another folder shows none of these clips.
         assert!(index.sync(&root.join("elsewhere")).unwrap().is_empty());
         drop(index);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_keeps_starred_and_newest() {
+        let f = |name: &str, days: i64, mb: u64| FoundFile { path: name.into(), created: 100 * 86_400 - days * 86_400, modified: 0, size: mb << 20 };
+        let clips = || vec![f("new", 0, 500), f("a", 5, 100), f("b", 20, 100), f("star", 40, 100), f("c", 60, 100)];
+        // Stored with other capitals than the folder now has: still kept.
+        let stars: std::collections::HashSet<PathBuf> = [PathBuf::from("STAR")].into();
+        let now = 100 * 86_400;
+        let names = |v: Vec<PathBuf>| v.into_iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert!(cleanup_plan(clips(), &stars, 0, 0, now).is_empty());
+        // Older than 30 days: c (star is kept).
+        assert_eq!(names(cleanup_plan(clips(), &stars, 0, 30 * 86_400, now)), ["c"]);
+        // 900 MB total, limit 700 MB: oldest unstarred first (c, b).
+        assert_eq!(names(cleanup_plan(clips(), &stars, 700 << 20, 0, now)), ["c", "b"]);
+        // A limit below the newest clip removes everything but it and the starred one.
+        assert_eq!(names(cleanup_plan(clips(), &stars, 1, 0, now)), ["c", "b", "a"]);
     }
 }

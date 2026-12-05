@@ -1,5 +1,5 @@
 // Storage & Upload page: local storage, cloud providers, upload settings and the upload queue.
-import { Theme, Icons, Icon, Card, CardTitle, Button, IconButton, Switch } from "widgets.slint";
+import { Theme, Icons, Icon, Card, CardTitle, Button, IconButton, Switch, Dropdown, SettingRow } from "widgets.slint";
 import { ScrollView, LineEdit } from "std-widgets.slint";
 
 export struct GameUsage {
@@ -154,6 +154,11 @@ export component StoragePage inherits ScrollView {
     in property <bool> auto-upload;
     in property <bool> delete-after-upload;
     in property <bool> upload-metered;
+    // Storage cleanup: indexes into the options below.
+    in property <int> cleanup-gb;
+    in property <int> cleanup-days;
+    callback cleanup-gb-selected(int);
+    callback cleanup-days-selected(int);
     callback open-folder();
     callback change-folder();
     callback add-provider(bool);
@@ -194,6 +199,30 @@ export component StoragePage inherits ScrollView {
                     alignment: start;
                     Button { text: "Open clips folder"; icon: Icons.folder; clicked => { root.open-folder(); } }
                     Button { text: "Change folder…"; clicked => { root.change-folder(); } }
+                }
+                SettingRow {
+                    label: "Keep the clips folder under";
+                    hint: "Past this size, the oldest clips go to the Recycle Bin. Starred clips and your newest clip are always kept.";
+                    Dropdown {
+                        y: (parent.height - self.height) / 2;
+                        width: 160px;
+                        label: "Keep the clips folder under";
+                        options: ["No limit", "10 GB", "25 GB", "50 GB", "100 GB", "250 GB"];
+                        current-index: root.cleanup-gb;
+                        selected(i) => { root.cleanup-gb-selected(i); }
+                    }
+                }
+                SettingRow {
+                    label: "Remove clips older than";
+                    hint: "Applies to every video in the clips folder except starred clips. They go to the Recycle Bin, so they can be restored.";
+                    Dropdown {
+                        y: (parent.height - self.height) / 2;
+                        width: 160px;
+                        label: "Remove clips older than";
+                        options: ["Never", "7 days", "14 days", "30 days", "90 days"];
+                        current-index: root.cleanup-days;
+                        selected(i) => { root.cleanup-days-selected(i); }
+                    }
                 }
             }
         }

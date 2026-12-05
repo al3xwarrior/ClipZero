@@ -72,6 +72,9 @@ const ICON_SIZE: i32 = 64;
 /// Frames in the editor's trim strip.
 const STRIP_FRAMES: usize = 10;
 const PAGE_PLAYER: i32 = 5;
+/// Storage cleanup choices, as the Storage page lists them (0 = off).
+const CLEANUP_GB: [u32; 6] = [0, 10, 25, 50, 100, 250];
+const CLEANUP_DAYS: [u32; 5] = [0, 7, 14, 30, 90];
 
 pub struct Ui {
     pub window: MainWindow,
@@ -98,6 +101,45 @@ pub struct Ui {
     light: bool,
     /// The clip in the Compress & Share dialog, while it is open.
     share: Option<ShareCtx>,
+    /// The last deleted clips, while their delete can be undone (Ctrl+Z or the toast's Undo).
+    pending_delete: Vec<PathBuf>,
+    /// Where a Shift-click selection starts: the last clip clicked with Ctrl or the check mark.
+    anchor: Option<PathBuf>,
+    delete_timer: Timer,
+    /// Executables of the programs listed by "Add game".
+    process_paths: Vec<PathBuf>,
+    processes: Rc<VecModel<ProcessRow>>,
+    /// Ctrl +/-: the zoom, on top of the monitor's scale.
+    zoom: f32,
+    /// Stops the running microphone test.
+    mic_test_stop: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        // The library thread finishes its queue before it ends.
+        for p in std::mem::take(&mut self.pending_delete) {
+            self.library.send(Command::FinishDelete(p));
+        }
+        self.mic_test(None);
+    }
+}
+
+/// Adds a game by its executable (from "Add game") and says so.
+fn add_custom_game(path: PathBuf) {
+    let Some(exe) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+    let name = file_description(&path).unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    with_app(move |a| {
+        a.update_settings(|s| {
+            s.custom_games.retain(|g| !g.exe.eq_ignore_ascii_case(&exe));
+            s.excluded_games.retain(|e| !e.eq_ignore_ascii_case(&exe));
+            s.custom_games.push(Game { name: name.clone(), exe, title_contains: None });
+            s.game_paths.insert(name.clone(), path);
+        });
+        if let Some(ui) = &a.ui {
+            ui.toast(&format!("{name} added. It is recorded whenever it is in front."));
+        }
+    });
 }
 
 impl Ui {
@@ -144,25 +186,37 @@ impl Ui {
                 });
             })
         });
-        let weak = window.as_weak();
-        window.on_add_game(move || {
-            let owner = weak.upgrade().and_then(|w| hwnd(&w)).map_or(0, |h| h.0 as isize);
-            pick_path(owner, false, |path| {
-                let Some(exe) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
-                let name = file_description(&path).unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
-                with_app(move |a| {
-                    a.update_settings(|s| {
-                        s.custom_games.retain(|g| !g.exe.eq_ignore_ascii_case(&exe));
-                        s.excluded_games.retain(|e| !e.eq_ignore_ascii_case(&exe));
-                        s.custom_games.push(Game { name: name.clone(), exe, title_contains: None });
-                        s.game_paths.insert(name.clone(), path);
-                    });
-                    if let Some(ui) = &a.ui {
-                        ui.toast(&format!("{name} added. It is recorded whenever it is in front."));
-                    }
-                });
-            });
+        window.on_add_game(|| with_ui(|ui| ui.show_process_picker()));
+        window.on_process_chosen(|i| {
+            with_ui(move |ui| {
+                ui.window.set_process_picker(false);
+                if let Some(path) = ui.process_paths.get(i as usize).cloned() {
+                    add_custom_game(path);
+                }
+            })
         });
+        let weak = window.as_weak();
+        window.on_browse_exe(move || {
+            let owner = weak.upgrade().and_then(|w| hwnd(&w)).map_or(0, |h| h.0 as isize);
+            pick_path(owner, false, add_custom_game);
+        });
+        window.on_toast_action_clicked(|| with_ui(|ui| ui.undo_delete()));
+        window.on_zoom(|step| {
+            with_app(move |a| {
+                // 50%–200% in 10% steps.
+                let zoom = if step == 0 { 1.0 } else { ((a.settings.zoom * 10.0).round() + step as f32).clamp(5.0, 20.0) / 10.0 };
+                a.update_settings(|s| s.zoom = zoom);
+                if let Some(ui) = &a.ui {
+                    ui.toast(&format!("Zoom {:.0}% (Ctrl + / Ctrl - / Ctrl 0)", zoom * 100.0));
+                }
+            })
+        });
+        window.on_mic_test(|on| with_app(move |a| {
+            let device = a.settings.microphone_device.clone();
+            if let Some(ui) = &mut a.ui {
+                ui.mic_test(on.then_some(device));
+            }
+        }));
         let weak = window.as_weak();
         window.on_change_folder(move || {
             let owner = weak.upgrade().and_then(|w| hwnd(&w)).map_or(0, |h| h.0 as isize);
@@ -180,6 +234,37 @@ impl Ui {
         actions.on_show_in_folder(|path| crate::app::open_in_explorer(Path::new(path.as_str()), true));
         actions.on_rename(|path, name| with_ui(move |ui| ui.library.send(Command::Rename(path.as_str().into(), name.into()))));
         actions.on_delete(|path| with_ui(move |ui| ui.library.send(Command::Delete(path.as_str().into()))));
+        actions.on_undo_delete(|| with_ui(|ui| ui.undo_delete()));
+        actions.on_copy(|path| with_ui(move |ui| ui.copy_clips(&[PathBuf::from(path.as_str())])));
+        actions.on_toggle_favorite(|path| {
+            with_ui(move |ui| {
+                let path = PathBuf::from(path.as_str());
+                let on = !ui.all.iter().any(|c| c.path == path && c.favorite);
+                ui.library.send(Command::Favorite(vec![path], on));
+            })
+        });
+        actions.on_select(|path, ctrl, shift| with_ui(move |ui| ui.select(PathBuf::from(path.as_str()), ctrl, shift)));
+        window.on_select_all(|| with_ui(|ui| ui.set_selection(ui.library_grid.clips.borrow().iter().map(|c| c.path.clone()).collect())));
+        window.on_select_clear(|| with_ui(|ui| ui.set_selection(HashSet::new())));
+        window.on_select_move(|dx, dy| with_ui(move |ui| ui.select_move(dx as isize + dy as isize * ui.library_grid.columns.get() as isize)));
+        window.on_selection_delete(|| {
+            with_ui(|ui| {
+                for p in ui.selection() {
+                    ui.library.send(Command::Delete(p));
+                }
+                ui.set_selection(HashSet::new());
+            })
+        });
+        window.on_selection_copy(|| with_ui(|ui| ui.copy_clips(&ui.selection())));
+        window.on_selection_favorite(|| {
+            with_ui(|ui| {
+                let sel = ui.selection();
+                // Stars them all, unless all are starred already.
+                let on = !ui.all.iter().filter(|c| sel.contains(&c.path)).all(|c| c.favorite);
+                ui.library.send(Command::Favorite(sel, on));
+            })
+        });
+        window.on_player_copy(|| with_ui(|ui| ui.copy_clips(&[ui.player_path.clone()])));
         actions.on_share(|path| with_app(move |a| a.open_share(PathBuf::from(path.as_str()), 0.0, 0.0, Vec::new())));
         window.on_player_share(|| {
             with_app(|a| {
@@ -382,7 +467,15 @@ impl Ui {
             sign_in_cancel: Arc::new(AtomicBool::new(false)),
             light: false,
             share: None,
+            pending_delete: Vec::new(),
+            anchor: None,
+            delete_timer: Timer::default(),
+            process_paths: Vec::new(),
+            processes: Rc::new(VecModel::default()),
+            zoom: settings.zoom,
+            mic_test_stop: None,
         };
+        ui.window.set_processes(ModelRc::from(ui.processes.clone()));
         ui.load_settings(settings);
         ui.sync();
         Ok(ui)
@@ -400,6 +493,14 @@ impl Ui {
         // Restore it if minimized (also overrides a minimized start requested by the launcher).
         self.window.window().set_minimized(false);
         self.title_bar();
+        if let Some(h) = hwnd(&self.window) {
+            // Reapplies the zoom when the window moves to a monitor with another scale.
+            unsafe {
+                let _ = windows::Win32::UI::Shell::SetWindowSubclass(h, Some(dpi_subclass), 1, 0);
+            }
+        }
+        // After winit has created the window and set the monitor's scale.
+        Timer::single_shot(Duration::from_millis(150), || with_ui(|ui| ui.apply_zoom()));
         if let Some(h) = hwnd(&self.window) {
             unsafe {
                 let _ = SetForegroundWindow(h);
@@ -439,13 +540,188 @@ impl Ui {
     }
 
     pub fn toast(&self, msg: &str) {
+        self.toast_with(msg, "", Duration::from_secs(4));
+    }
+
+    /// A toast with a button (`action`, "" for none), shown for `time`.
+    fn toast_with(&self, msg: &str, action: &str, time: Duration) {
         self.window.set_toast(msg.into());
+        self.window.set_toast_action(action.into());
         let weak = self.window.as_weak();
-        self.toast_timer.start(TimerMode::SingleShot, Duration::from_secs(4), move || {
+        self.toast_timer.start(TimerMode::SingleShot, time, move || {
             if let Some(w) = weak.upgrade() {
                 w.set_toast("".into());
+                w.set_toast_action("".into());
             }
         });
+    }
+
+    /// Seconds a delete can be undone before the clip goes to the Recycle Bin.
+    const UNDO_SECS: u64 = 10;
+
+    /// A clip was deleted. Deletes within one undo window (several selected clips) are undone together.
+    fn on_deleted(&mut self, path: PathBuf) {
+        self.pending_delete.push(path);
+        let n = self.pending_delete.len();
+        let what = if n == 1 { "Clip".to_string() } else { format!("{n} clips") };
+        self.toast_with(&format!("{what} moved to the Recycle Bin (Ctrl+Z to undo)"), "Undo", Duration::from_secs(Self::UNDO_SECS));
+        self.delete_timer.start(TimerMode::SingleShot, Duration::from_secs(Self::UNDO_SECS), || {
+            with_ui(|ui| {
+                for p in std::mem::take(&mut ui.pending_delete) {
+                    ui.library.send(Command::FinishDelete(p));
+                }
+            })
+        });
+    }
+
+    /// Brings back the last deleted clips, if their delete can still be undone.
+    fn undo_delete(&mut self) {
+        let restored = std::mem::take(&mut self.pending_delete);
+        if restored.is_empty() {
+            return;
+        }
+        self.delete_timer.stop();
+        self.toast(if restored.len() == 1 { "Clip restored" } else { "Clips restored" });
+        for p in restored {
+            self.library.send(Command::UndoDelete(p));
+        }
+    }
+
+    /// Puts clips on the clipboard as files, ready to paste.
+    fn copy_clips(&self, paths: &[PathBuf]) {
+        let Some(owner) = hwnd(&self.window) else { return };
+        let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        match share::copy_files(owner, &refs) {
+            Ok(()) if paths.len() == 1 => self.toast("Clip copied. Paste it anywhere with Ctrl+V."),
+            Ok(()) => self.toast(&format!("{} clips copied. Paste them anywhere with Ctrl+V.", paths.len())),
+            Err(e) => self.toast(&format!("Could not copy: {}", e.message())),
+        }
+    }
+
+    /// The selected clips, in the order shown.
+    fn selection(&self) -> Vec<PathBuf> {
+        let sel = self.library_grid.selected.borrow();
+        self.library_grid.clips.borrow().iter().filter(|c| sel.contains(&c.path)).map(|c| c.path.clone()).collect()
+    }
+
+    /// Replaces the selection and updates the cards and the selection bar.
+    fn set_selection(&self, new: HashSet<PathBuf>) {
+        let old = self.library_grid.selected.replace(new);
+        let sel = self.library_grid.selected.borrow();
+        for p in old.symmetric_difference(&sel) {
+            self.library_grid.changed(p);
+        }
+        let w = &self.window;
+        w.set_selected_count(sel.len() as i32);
+        let one = (sel.len() == 1).then(|| self.library_grid.clips.borrow().iter().find(|c| sel.contains(&c.path)).map(|c| card(c, &self.thumbs, true))).flatten();
+        w.set_selected_one(one.unwrap_or_default());
+    }
+
+    /// A Ctrl-click (toggle) or Shift-click (range from the anchor) on a clip.
+    fn select(&mut self, path: PathBuf, ctrl: bool, shift: bool) {
+        let mut sel = self.library_grid.selected.borrow().clone();
+        let view: Vec<PathBuf> = self.library_grid.clips.borrow().iter().map(|c| c.path.clone()).collect();
+        let pos = |p: &PathBuf| view.iter().position(|v| v == p);
+        match self.anchor.as_ref().and_then(pos).zip(pos(&path)) {
+            Some((a, b)) if shift => sel.extend(view[a.min(b)..=a.max(b)].iter().cloned()),
+            _ if ctrl || shift => {
+                if !sel.remove(&path) {
+                    sel.insert(path.clone());
+                }
+                self.anchor = Some(path);
+            }
+            _ => {}
+        }
+        self.set_selection(sel);
+        self.window.invoke_focus_shortcuts();
+    }
+
+    /// Arrow keys: moves a single selection `by` places (starting at the first clip).
+    fn select_move(&mut self, by: isize) {
+        let view: Vec<PathBuf> = self.library_grid.clips.borrow().iter().map(|c| c.path.clone()).collect();
+        if view.is_empty() {
+            return;
+        }
+        let current = self.anchor.as_ref().and_then(|a| view.iter().position(|v| v == a)).filter(|_| !self.library_grid.selected.borrow().is_empty());
+        let next = current.map_or(0, |i| (i as isize + by).clamp(0, view.len() as isize - 1) as usize);
+        self.anchor = Some(view[next].clone());
+        self.set_selection([view[next].clone()].into());
+    }
+
+    /// Lists running programs for "Add game".
+    fn show_process_picker(&mut self) {
+        let list = games::running_windows();
+        let rows: Vec<ProcessRow> = list
+            .iter()
+            .map(|(title, exe)| {
+                let name = file_description(exe).unwrap_or_else(|| exe.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+                let file = exe.file_name().unwrap_or_default().to_string_lossy();
+                let detail = if *title == name { file.into_owned() } else { format!("{title} · {file}") };
+                ProcessRow { icon: self.thumbs.get(exe), initial: initial(&name).into(), name: name.into(), detail: detail.into() }
+            })
+            .collect();
+        self.process_paths = list.into_iter().map(|(_, exe)| exe).collect();
+        self.processes.set_vec(rows);
+        self.window.set_process_picker(true);
+    }
+
+    /// Starts (`Some(device)`) or stops (`None`) the microphone test in Settings.
+    pub fn mic_test(&mut self, device: Option<Option<String>>) {
+        if let Some(stop) = self.mic_test_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.window.set_mic_level(0.0);
+        self.window.set_mic_test_error("".into());
+        let Some(device) = device else { return };
+        let stop = Arc::new(AtomicBool::new(false));
+        self.mic_test_stop = Some(stop.clone());
+        let weak = self.window.as_weak();
+        std::thread::spawn(move || {
+            let w = weak.clone();
+            let s = stop.clone();
+            let result = audio::meter(device, stop, move |level| {
+                let w = w.clone();
+                let s = s.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w.upgrade().filter(|_| !s.load(Ordering::Relaxed)) {
+                        // Falls back slowly, like a level meter.
+                        w.set_mic_level(level.max(w.get_mic_level() * 0.7));
+                    }
+                });
+            });
+            if let Err(e) = result {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = weak.upgrade() {
+                        w.set_mic_test_error(e.into());
+                    }
+                });
+            }
+        });
+    }
+
+    /// Applies the zoom (Ctrl +/-) by scaling the window's scale factor.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = zoom;
+        self.apply_zoom();
+    }
+
+    fn apply_zoom(&self) {
+        use slint::platform::WindowEvent;
+        let w = self.window.window();
+        // The window exists (and has its real size) only some time after show().
+        let Some(h) = hwnd(&self.window).filter(|_| w.is_visible()) else { return };
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h) };
+        if dpi == 0 {
+            return;
+        }
+        let sf = dpi as f32 / 96.0 * self.zoom;
+        if (w.scale_factor() - sf).abs() < 0.001 {
+            return;
+        }
+        let size = w.size();
+        w.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: sf });
+        w.dispatch_event(WindowEvent::Resized { size: size.to_logical(sf) });
+        w.request_redraw();
     }
 
     /// kind: 0 idle, 1 recording, 2 paused, 3 problem. `recording`: game and start time.
@@ -477,6 +753,7 @@ impl Ui {
     fn on_library(&mut self, update: Update) {
         match update {
             Update::Error(e) => self.toast(&e),
+            Update::Deleted(path) => self.on_deleted(path),
             Update::Clips(clips) => {
                 self.all = clips;
                 let mut names: Vec<String> = self.all.iter().map(|c| game_label(&c.game).to_string()).collect();
@@ -743,6 +1020,7 @@ impl Ui {
             .filter(|c| game.is_none_or(|g| game_label(&c.game) == g))
             .filter(|c| now - c.created <= max_age)
             .filter(|c| query.is_empty() || title(c).to_lowercase().contains(&query) || c.game.to_lowercase().contains(&query))
+            .filter(|c| c.favorite || !w.get_favorites_only())
             .cloned()
             .collect();
         match w.get_sort() {
@@ -757,7 +1035,10 @@ impl Ui {
             (n, total) => format!("{n} of {total} clips"),
         };
         w.set_library_summary(summary.into());
+        // Clips that are no longer shown leave the selection.
+        let kept: HashSet<PathBuf> = view.iter().filter(|c| self.library_grid.selected.borrow().contains(&c.path)).map(|c| c.path.clone()).collect();
         self.library_grid.set(view);
+        self.set_selection(kept);
     }
 
     fn refresh_stats(&self) {
@@ -807,6 +1088,12 @@ impl Ui {
                     row.icon = self.thumbs.game_icon(&row.name);
                     self.games_model.set_row_data(i, row);
                 }
+            }
+            if let Some(i) = self.process_paths.iter().position(|p| *p == path)
+                && let Some(mut row) = self.processes.row_data(i)
+            {
+                row.icon = self.thumbs.get(&path);
+                self.processes.set_row_data(i, row);
             }
         } else {
             self.library_grid.changed(&path);
@@ -899,6 +1186,9 @@ impl Ui {
             share_auto: s.share_auto,
             share_defer: s.share_defer,
             share_keep: c.share_keep.index(&s.share_keep_days),
+            save_sound: s.save_sound,
+            cleanup_gb: CLEANUP_GB.iter().position(|v| *v == s.cleanup_gb).unwrap_or(0) as i32,
+            cleanup_days: CLEANUP_DAYS.iter().position(|v| *v == s.cleanup_days).unwrap_or(0) as i32,
         });
         let theme = w.global::<Theme>();
         theme.set_light(s.light_mode);
@@ -929,6 +1219,9 @@ impl Ui {
         self.games_model.set_vec(rows);
 
         self.set_game_paths(&s.game_paths);
+        if self.zoom != s.zoom {
+            self.set_zoom(s.zoom);
+        }
         if self.clips_dir != s.clips_dir {
             self.clips_dir = s.clips_dir.clone();
         }
@@ -966,6 +1259,9 @@ impl Ui {
             share_auto: u.share_auto,
             share_defer: u.share_defer,
             share_keep_days: c.share_keep.value(u.share_keep).unwrap_or(base.share_keep_days),
+            save_sound: u.save_sound,
+            cleanup_gb: CLEANUP_GB.get(u.cleanup_gb as usize).copied().unwrap_or(base.cleanup_gb),
+            cleanup_days: CLEANUP_DAYS.get(u.cleanup_days as usize).copied().unwrap_or(base.cleanup_days),
             ..base.clone()
         }
     }
@@ -1018,11 +1314,13 @@ struct Grid {
     columns: Cell<usize>,
     thumbs: Rc<ThumbCache>,
     notify: ModelNotify,
+    /// Clips picked for a group action (Ctrl/Shift-click, the check mark, arrow keys).
+    selected: RefCell<HashSet<PathBuf>>,
 }
 
 impl Grid {
     fn new(thumbs: Rc<ThumbCache>) -> Self {
-        Self { clips: RefCell::new(Vec::new()), columns: Cell::new(4), thumbs, notify: ModelNotify::default() }
+        Self { clips: RefCell::new(Vec::new()), columns: Cell::new(4), thumbs, notify: ModelNotify::default(), selected: RefCell::default() }
     }
     fn refresh(&self) {
         self.notify.reset();
@@ -1052,7 +1350,7 @@ impl Model for Grid {
     fn row_data(&self, row: usize) -> Option<ClipRow> {
         let clips = self.clips.borrow();
         let cols = self.columns.get();
-        let cards: Vec<ClipData> = clips.get(row * cols..((row + 1) * cols).min(clips.len()))?.iter().map(|c| card(c, &self.thumbs)).collect();
+        let cards: Vec<ClipData> = clips.get(row * cols..((row + 1) * cols).min(clips.len()))?.iter().map(|c| card(c, &self.thumbs, self.selected.borrow().contains(&c.path))).collect();
         Some(ClipRow { clips: ModelRc::new(VecModel::from(cards)) })
     }
     fn model_tracker(&self) -> &dyn ModelTracker {
@@ -1168,7 +1466,7 @@ fn shell_image(path: &Path, size: (i32, i32), flags: SIIGBF, opaque: bool) -> Op
     }
 }
 
-fn card(c: &ClipInfo, thumbs: &ThumbCache) -> ClipData {
+fn card(c: &ClipInfo, thumbs: &ThumbCache, selected: bool) -> ClipData {
     ClipData {
         path: c.path.to_string_lossy().as_ref().into(),
         title: title(c).into(),
@@ -1177,7 +1475,19 @@ fn card(c: &ClipInfo, thumbs: &ThumbCache) -> ClipData {
         thumb: thumbs.get(&c.path),
         icon: thumbs.game_icon(&c.game),
         initial: initial(game_label(&c.game)).into(),
+        favorite: c.favorite,
+        selected,
     }
+}
+
+/// Window subclass: after a move to a monitor with another scale (winit then sets that scale),
+/// the zoom is applied again.
+unsafe extern "system" fn dpi_subclass(h: windows::Win32::Foundation::HWND, msg: u32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM, _: usize, _: usize) -> windows::Win32::Foundation::LRESULT {
+    let r = unsafe { windows::Win32::UI::Shell::DefSubclassProc(h, msg, wp, lp) };
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED {
+        Timer::single_shot(Duration::from_millis(50), || with_ui(|ui| ui.apply_zoom()));
+    }
+    r
 }
 
 /// An S3 client from the provider form (the stored secret when the field is left empty).
@@ -1290,7 +1600,6 @@ impl crate::app::App {
         w.set_share_preset(s.share_preset.min(share::CUSTOM as u32) as i32);
         w.set_share_custom_mb(format!("{}", s.share_custom_mb).into());
         w.set_share_mode(share::Mode::ALL.iter().position(|m| *m == s.share_mode).unwrap_or(1) as i32);
-        w.set_share_defer(s.share_defer);
         let length = if end > 0.0 { end.min(probe.duration) - start } else { probe.duration };
         let part = if length < probe.duration - 0.05 { format!(" of {}", clock(probe.duration.round() as u64)) } else { String::new() };
         let title = ui.all.iter().find(|c| c.path == path).map_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), title);
@@ -1381,7 +1690,8 @@ impl crate::app::App {
     }
 
     fn share_run(&mut self, request: share::Request, action: ShareAction) {
-        let defer = self.gaming() && self.ui.as_ref().is_some_and(|ui| ui.window.get_share_defer());
+        // Compressing from the dialog starts right away, also while gaming.
+        let defer = false;
         self.next_share += 1;
         let id = self.next_share;
         self.share_actions.insert(id, action);
@@ -1734,7 +2044,7 @@ mod tests {
     use super::*;
 
     fn clip(path: &str, game: &str) -> ClipInfo {
-        ClipInfo { path: path.into(), game: game.into(), created: 0, size: 0, duration: 0.0, width: 0, height: 0 }
+        ClipInfo { path: path.into(), game: game.into(), created: 0, size: 0, duration: 0.0, width: 0, height: 0, favorite: false }
     }
 
     #[test]

@@ -77,6 +77,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 SessionEvent::Started { encoder, width, height } => format!("encoder  {encoder} -> {width}x{height}"),
                 SessionEvent::Stats(s) => format!("stats    {s}"),
                 SessionEvent::Warning(w) => format!("warning  {w}"),
+                SessionEvent::Notice(t, n) => format!("notice   {t}: {n}"),
                 SessionEvent::CaptureClosed => "capture closed".into(),
                 SessionEvent::Failed(f) => {
                     let _ = tx.send(f.clone());

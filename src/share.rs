@@ -676,7 +676,13 @@ fn encode(r: &Request, p: &Probe, plan: &Plan, dst: &Path, gpu: Option<&Gpu>, ca
 /// Puts `path` on the clipboard as a file (like Copy in Explorer), so Ctrl+V in Discord,
 /// a chat app or a folder attaches or copies it.
 pub fn copy_file(owner: HWND, path: &Path) -> windows::core::Result<()> {
-    let wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain([0, 0]).collect();
+    copy_files(owner, &[path])
+}
+
+/// [`copy_file`] for several files at once.
+pub fn copy_files(owner: HWND, paths: &[&Path]) -> windows::core::Result<()> {
+    // Each path null-terminated, then one more null.
+    let wide: Vec<u16> = paths.iter().flat_map(|p| p.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect::<Vec<_>>()).chain([0]).collect();
     let header = size_of::<DROPFILES>();
     unsafe {
         OpenClipboard(Some(owner))?;

@@ -81,6 +81,7 @@ export global Icons {
     out property <string> share: "M640 190a150 150 0 1 1 300 0a150 150 0 1 1 -300 0zM84 512a150 150 0 1 1 300 0a150 150 0 1 1 -300 0zM640 834a150 150 0 1 1 300 0a150 150 0 1 1 -300 0zM812.5 228.9L256.5 550.9L211.5 473.1L767.5 151.1zM211.5 550.9L256.5 473.1L812.5 795.1L767.5 872.9z";
     out property <string> check: "M60 560l130-130l230 230l420-420l130 130l-550 550z";
     // Solid triangle (Atlas has no filled play glyph): the play button over videos.
+    out property <string> star: "M512 40L650 340L978 376L734 598L804 922L512 754L220 922L290 598L46 376L374 340Z";
     out property <string> play-solid: "M260 120L900 512L260 904z";
 }
 
@@ -111,6 +112,61 @@ export component GameIcon inherits Rectangle {
     if icon.width == 0: Text { text: root.initial; color: Theme.accent-text; font-size: root.height * 0.5; font-weight: 800; }
 }
 
+// The tooltip currently shown (one at a time), drawn by TipLayer over the whole window.
+export global Tip {
+    in-out property <string> text;
+    in-out property <length> x;
+    in-out property <length> y;
+    in-out property <length> width;
+    in-out property <length> height;
+    public function show(t: string, at: Point, w: length, h: length) {
+        x = at.x;
+        y = at.y;
+        width = w;
+        height = h;
+        text = t;
+    }
+    // Hides `t`, unless another tooltip replaced it meanwhile.
+    public function hide(t: string) {
+        if (text == t) { text = ""; }
+    }
+}
+
+// Shows `tip` after the pointer rests on a control for half a second.
+component TipTimer {
+    in property <string> tip;
+    in property <bool> hovered;
+    in property <Point> at;
+    in property <length> w;
+    in property <length> h;
+    Timer {
+        interval: 500ms;
+        running: root.hovered && root.tip != "" && Tip.text != root.tip;
+        triggered => { Tip.show(root.tip, root.at, root.w, root.h); }
+    }
+    changed hovered => { if (!hovered) { Tip.hide(tip); } }
+}
+
+// Place last in the window, so the tooltip is drawn over everything.
+export component TipLayer inherits Rectangle {
+    if Tip.text != "": Rectangle {
+        property <length> below: Tip.y + Tip.height + 6px;
+        width: min(label.preferred-width + 20px, 320px);
+        height: label.preferred-height + 12px;
+        x: clamp(Tip.x + (Tip.width - self.width) / 2, 6px, root.width - self.width - 6px);
+        y: below + self.height + 6px <= root.height ? below : Tip.y - self.height - 6px;
+        background: Theme.popup;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: Theme.shadow;
+        label := Text { width: parent.width - 20px; text: Tip.text; color: Theme.text; font-size: 12px; wrap: word-wrap; horizontal-alignment: center; }
+        // A tooltip whose control went away without being left must not stay.
+        Timer { interval: 6s; running: true; triggered => { Tip.text = ""; } }
+    }
+}
+
 export component Card inherits Rectangle {
     background: Theme.card;
     border-radius: Theme.radius;
@@ -134,6 +190,8 @@ export component Button inherits Rectangle {
     in property <bool> primary: false;
     in property <bool> enabled: true;
     in property <string> badge;
+    // Explains what the button does, shown when the pointer rests on it.
+    in property <string> tooltip;
     callback clicked();
     height: 36px;
     horizontal-stretch: 0;
@@ -149,6 +207,8 @@ export component Button inherits Rectangle {
     accessible-label: text;
     accessible-action-default => { clicked(); }
     forward-focus: focus;
+    // First, so nothing of it sits above the TouchArea.
+    TipTimer { tip: root.tooltip; hovered: touch.has-hover; at: root.absolute-position; w: root.width; h: root.height; }
     focus := FocusScope {
         enabled: root.enabled;
         key-pressed(e) => {
@@ -159,7 +219,7 @@ export component Button inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => { Tip.hide(root.tooltip); root.clicked(); }
     }
     HorizontalLayout {
         padding-left: 14px;
@@ -184,6 +244,8 @@ export component IconButton inherits Rectangle {
     in property <string> label;
     in property <color> icon-color: Theme.muted;
     in property <length> size: 18px;
+    // Shown when the pointer rests on it; defaults to the label.
+    in property <string> tooltip: label;
     callback clicked();
     width: 30px;
     height: 30px;
@@ -195,7 +257,8 @@ export component IconButton inherits Rectangle {
     accessible-role: button;
     accessible-label: label;
     accessible-action-default => { clicked(); }
-    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { Tip.hide(root.tooltip); root.clicked(); } }
+    TipTimer { tip: root.tooltip; hovered: touch.has-hover; at: root.absolute-position; w: root.width; h: root.height; }
     Icon { d: icon; width: root.size; height: root.size; color: root.icon-color; }
 }
 
