@@ -6,7 +6,7 @@
 //! D3D11 video processor and handed to the encoder as a GPU surface; frames are
 //! never copied to system memory. Only the compressed bitstream reaches the CPU.
 
-use std::{mem::ManuallyDrop, ptr::null_mut};
+use std::{mem::ManuallyDrop, ptr::null_mut, sync::Mutex};
 
 use windows::{
     Win32::{
@@ -45,6 +45,8 @@ pub struct EncoderConfig {
 /// shortcut: a surface counts as free once its frame's packet came out; switch to IMFTrackedSample if corrupted frames ever appear.
 const MIN_SLOTS: usize = 4;
 const MAX_SLOTS: usize = 8;
+/// Longest gap between keyframes (100 ns): the replay buffer drops whole GOPs.
+const KEY_INTERVAL: i64 = 20_000_000;
 
 pub struct HwEncoder {
     pub name: String,
@@ -69,8 +71,9 @@ pub struct HwEncoder {
     provides_samples: bool,
     output_size: u32,
     codec: Option<ICodecAPI>,
-    /// Frames output since the last keyframe; used to force keyframes if the encoder ignores the GOP size.
-    since_key: u32,
+    /// Time (100 ns) of the last keyframe, or of the last forced one still on its way. Keyframes
+    /// are forced by time, not frame count, because repeated frames are skipped.
+    last_key: i64,
 }
 
 impl HwEncoder {
@@ -92,7 +95,7 @@ impl HwEncoder {
                 sequence_header: None,
                 cfg,
                 codec: transform.cast().ok(),
-                since_key: 0,
+                last_key: 0,
                 transform,
                 events,
                 _manager: manager,
@@ -141,40 +144,47 @@ impl HwEncoder {
         }
     }
 
-    /// Converts `source` and submits it. Returns false (frame dropped) when the
+    /// Converts the captured frame and submits it. Returns false (frame dropped) when the
     /// encoder is not ready for more input.
-    pub fn encode(&mut self, source: &Latest, pts: i64, duration: i64) -> Result<bool> {
+    pub fn encode(&mut self, source: &Mutex<Latest>, pts: i64, duration: i64) -> Result<bool> {
         if self.pending_input == 0 {
             return Ok(false);
         }
         unsafe {
-            if self.input.as_ref().is_none_or(|(g, _)| *g != source.generation) {
-                self.bind_source(source)?;
-            }
             // The replay buffer can only evict at keyframes; don't rely on the encoder honouring the GOP size.
-            if self.since_key > 2 * self.cfg.fps
+            if pts - self.last_key > KEY_INTERVAL
                 && let Some(codec) = &self.codec
             {
                 let _ = set_u32(codec, &CODECAPI_AVEncVideoForceKeyFrame, 1);
-                self.since_key = 0;
+                self.last_key = pts;
             }
             if (self.submitted - self.received) as usize + 2 > self.slots.len() && self.slots.len() < MAX_SLOTS {
                 self.add_slot()?;
             }
-            let (texture, view) = &self.slots[self.next_slot];
-            self.next_slot = (self.next_slot + 1) % self.slots.len();
-            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                Enable: true.into(),
-                pInputSurface: ManuallyDrop::new(self.input.as_ref().map(|(_, v)| v.clone())),
-                ..Default::default()
+            let texture = {
+                // Held only for the GPU conversion: the capture thread waits for nothing else. The
+                // conversion is queued on the same immediate context as the capture's next copy,
+                // so it reads this frame even after the lock is released.
+                let source = source.lock().unwrap();
+                if self.input.as_ref().is_none_or(|(g, _)| *g != source.generation) {
+                    self.bind_source(&source)?;
+                }
+                let (texture, view) = &self.slots[self.next_slot];
+                let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: true.into(),
+                    pInputSurface: ManuallyDrop::new(self.input.as_ref().map(|(_, v)| v.clone())),
+                    ..Default::default()
+                };
+                let streams = [stream];
+                let blt = self.video_context.VideoProcessorBlt(&self.processor, view, 0, &streams);
+                let [mut stream] = streams;
+                ManuallyDrop::drop(&mut stream.pInputSurface);
+                blt?;
+                texture.clone()
             };
-            let streams = [stream];
-            let blt = self.video_context.VideoProcessorBlt(&self.processor, view, 0, &streams);
-            let [mut stream] = streams;
-            ManuallyDrop::drop(&mut stream.pInputSurface);
-            blt?;
+            self.next_slot = (self.next_slot + 1) % self.slots.len();
 
-            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?;
+            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &texture, 0, false)?;
             if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
                 buffer.SetCurrentLength(b2.GetContiguousLength()?)?;
             }
@@ -279,7 +289,9 @@ impl HwEncoder {
             }
             // IDR NAL presence is authoritative for H.264, regardless of MFT sample attributes.
             let keyframe = crate::mux::nal_units(&data).any(|n| n.first().map(|b| b & 0x1f) == Some(5));
-            self.since_key = if keyframe { 0 } else { self.since_key + 1 };
+            if keyframe {
+                self.last_key = self.last_key.max(sample.GetSampleTime()?);
+            }
             out.push(Packet { pts: sample.GetSampleTime()?, keyframe, data: data.into() });
             self.received += 1;
         }
@@ -504,7 +516,7 @@ mod tests {
         let gpu = Gpu::new().unwrap();
         stage("D3D11 device");
         let (w, h) = (1920, 1200);
-        let latest = Latest { texture: create_texture(&gpu.device, w, h).unwrap(), width: w, height: h, generation: 0 };
+        let latest = std::sync::Mutex::new(Latest { texture: create_texture(&gpu.device, w, h).unwrap(), width: w, height: h, generation: 0 });
         stage("1 BGRA frame texture");
         let cfg = EncoderConfig { width: w, height: h, fps: 60, bitrate: 20_000_000, preferred: "auto".into() };
         let parts = unsafe { create_processor(&gpu, &cfg).unwrap() };

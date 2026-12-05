@@ -171,6 +171,8 @@ impl Ui {
     pub fn new(settings: &Settings) -> Result<Self, slint::PlatformError> {
         let window = MainWindow::new()?;
         window.set_version(env!("CARGO_PKG_VERSION").into());
+        let accents: Vec<slint::Color> = crate::app::ACCENTS.iter().map(|c| { let [_, r, g, b] = c.to_be_bytes(); slint::Color::from_rgb_u8(r, g, b) }).collect();
+        window.global::<Theme>().set_accents(ModelRc::new(VecModel::from(accents)));
 
         let thumbs = Rc::new(ThumbCache::new(spawn_thumbnailer()));
         let library_grid = Rc::new(Grid::new(thumbs.clone()));
@@ -791,8 +793,12 @@ impl Ui {
     fn set_selection(&self, new: HashSet<PathBuf>) {
         let old = self.library_grid.selected.replace(new);
         let sel = self.library_grid.selected.borrow();
-        for p in old.symmetric_difference(&sel) {
-            self.library_grid.changed(p);
+        let changed: Vec<&PathBuf> = old.symmetric_difference(&sel).collect();
+        // Ctrl+A on a big library: one reset beats a row notification per card.
+        if changed.len() > 16 {
+            self.library_grid.refresh();
+        } else {
+            changed.into_iter().for_each(|p| self.library_grid.changed(p));
         }
         let w = &self.window;
         w.set_selected_count(sel.len() as i32);
@@ -1027,14 +1033,22 @@ impl Ui {
         match event {
             player::Event::Opened { duration, tracks, width, height, fps } => {
                 w.set_player_fps(fps as f32);
-                crate::log::debug(format!("player: {} ({duration:.1} s, {tracks} audio tracks, shown at {width}x{height})", self.player_path.display()));
+                crate::log::debug(format_args!("player: {} ({duration:.1} s, {tracks} audio tracks, shown at {width}x{height})", self.player_path.display()));
                 w.set_player_duration(w.get_player_duration().max(duration as f32));
                 let rows: Vec<PlayerTrack> = (0..tracks).map(|i| PlayerTrack { name: track_name(i, tracks).into(), on: true }).collect();
                 w.set_player_tracks(ModelRc::new(VecModel::from(rows)));
             }
             player::Event::Frame => {
-                if let Some(frame) = self.player.as_ref().and_then(Player::take_frame) {
+                if let Some(player) = &self.player
+                    && let Some(frame) = player.take_frame()
+                {
+                    let old = w.get_player_frame();
                     w.set_player_frame(Image::from_rgb8(frame));
+                    // The frame just replaced goes back to the player to decode into.
+                    if let Some(buffer) = old.to_rgb8() {
+                        drop(old);
+                        player.recycle(buffer);
+                    }
                 }
             }
             player::Event::Position { secs, playing } => {
@@ -1663,9 +1677,8 @@ fn shell_image(path: &Path, size: (i32, i32), flags: SIIGBF, opaque: bool) -> Op
 /// `white` (a white shape on transparency) in the color `c`.
 fn tinted(white: &Image, c: slint::Color) -> Image {
     let Some(mut px) = white.to_rgba8() else { return white.clone() };
-    let tint = |v: u8, c: u8| (v as u16 * c as u16 / 255) as u8;
     for p in px.make_mut_slice() {
-        (p.r, p.g, p.b) = (tint(p.r, c.red()), tint(p.g, c.green()), tint(p.b, c.blue()));
+        (p.r, p.g, p.b) = (crate::app::tint(p.r, c.red()), crate::app::tint(p.g, c.green()), crate::app::tint(p.b, c.blue()));
     }
     Image::from_rgba8(px)
 }

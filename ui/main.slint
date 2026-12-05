@@ -394,9 +394,6 @@ export component MainWindow inherits Window {
         shortcuts.focus();
     }
 
-    function start-rename(clip: ClipData) {
-        ClipActions.renaming = clip.path;
-    }
     // Bumped by Ctrl+F to focus the search box.
     property <int> search-focus;
 
@@ -417,7 +414,7 @@ export component MainWindow inherits Window {
             if (e.text == Key.Delete && root.selected-count > 0) { root.selection-delete(); return accept; }
             if (e.text == Key.Escape && root.selected-count > 0) { root.select-clear(); return accept; }
             if (e.text == Key.Return && root.selected-one.path != "") { ClipActions.play(root.selected-one.path); return accept; }
-            if (e.text == Key.F2 && root.selected-one.path != "") { root.start-rename(root.selected-one); return accept; }
+            if (e.text == Key.F2 && root.selected-one.path != "") { ClipActions.renaming = root.selected-one.path; return accept; }
             if (e.text == Key.RightArrow) { root.select-move(1, 0); return accept; }
             if (e.text == Key.LeftArrow) { root.select-move(-1, 0); return accept; }
             if (e.text == Key.DownArrow) { root.select-move(0, 1); return accept; }

@@ -59,7 +59,13 @@ pub enum Event {
 struct Slot {
     frame: Mutex<Option<Frame>>,
     pending: AtomicBool,
+    /// Frames the window has finished showing, decoded into again: a new 2.7 MB buffer per
+    /// frame costs page faults on every first write.
+    spare: Mutex<Vec<Frame>>,
 }
+
+/// Spare frames kept for reuse (the decode queue plus the one on screen).
+const SPARE_FRAMES: usize = 6;
 
 pub struct Player {
     tx: mpsc::Sender<Command>,
@@ -93,6 +99,14 @@ impl Player {
     pub fn take_frame(&self) -> Option<Frame> {
         self.slot.pending.store(false, Ordering::Release);
         self.slot.frame.lock().unwrap().take()
+    }
+
+    /// Hands back a frame that is no longer shown, to be decoded into again.
+    pub fn recycle(&self, frame: Frame) {
+        let mut spare = self.slot.spare.lock().unwrap();
+        if spare.len() < SPARE_FRAMES {
+            spare.push(frame);
+        }
     }
 }
 
@@ -253,16 +267,42 @@ impl Smooth {
     }
 }
 
-fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &Slot) -> Result<()> {
+/// A source reader that converts and scales video to RGB32, on the GPU when given a device manager.
+unsafe fn open_reader(path: &Path, manager: Option<&IMFDXGIDeviceManager>) -> Result<IMFSourceReader> {
     unsafe {
         let mut attrs = None;
-        MFCreateAttributes(&mut attrs, 2)?;
+        MFCreateAttributes(&mut attrs, 4)?;
         let attrs = attrs.unwrap();
         attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
-        // Without it the software decoder buffers far more frames (~250 MB instead of ~70 MB for 1200p).
-        // GPU decoding was measured too: a third of the CPU but ~150 MB (D3D11 device), so software wins here.
+        // Without it the decoder buffers far more frames (~250 MB instead of ~70 MB for 1200p in software).
         attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
-        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs)?;
+        if let Some(m) = manager {
+            attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, m)?;
+            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+        }
+        MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs)
+    }
+}
+
+fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &Slot) -> Result<()> {
+    unsafe {
+        // Decoded and scaled on the GPU (DXVA): about a third of the CPU of software decoding, for
+        // more memory while a clip is open (the D3D11 device). Software decoding if that fails.
+        let gpu = crate::capture::Gpu::new().ok();
+        let manager = gpu.as_ref().and_then(|g| {
+            let (mut token, mut manager) = (0, None);
+            MFCreateDXGIDeviceManager(&mut token, &mut manager).ok()?;
+            let manager = manager?;
+            manager.ResetDevice(&g.device, token).ok()?;
+            Some(manager)
+        });
+        let reader = match &manager {
+            Some(m) => open_reader(path, Some(m)).or_else(|e| {
+                crate::log::log(format!("GPU decoding unavailable ({e}); decoding in software"));
+                open_reader(path, None)
+            })?,
+            None => open_reader(path, None)?,
+        };
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
 
         let (mut video, mut tracks) = (None, Vec::new());
@@ -332,8 +372,15 @@ fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &
                 None => (-1, MFCreateSample()?), // stream tick: no data
             }))
         };
+        let spare = || slot.spare.lock().unwrap().pop();
         let present = |frame: Frame| {
-            *slot.frame.lock().unwrap() = Some(frame);
+            // A frame the window never took (it was busy) can be reused right away.
+            if let Some(old) = slot.frame.lock().unwrap().replace(frame) {
+                let mut spare = slot.spare.lock().unwrap();
+                if spare.len() < SPARE_FRAMES {
+                    spare.push(old);
+                }
+            }
             if !slot.pending.swap(true, Ordering::AcqRel) {
                 sink(Event::Frame);
             }
@@ -425,7 +472,7 @@ fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &
                         Some((pts, _)) if pts < 0 => {}
                         Some((pts, s)) => {
                             let secs = pts as f64 / 1e7;
-                            let frame = to_frame(&s, w, h, stride)?;
+                            let frame = to_frame(&s, w, h, stride, spare())?;
                             if secs + 0.008 >= t {
                                 frames.push_back((secs, frame));
                                 break;
@@ -450,7 +497,7 @@ fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &
                 match read(vstream)? {
                     None => video_eos = true,
                     Some((pts, _)) if pts < 0 => {}
-                    Some((pts, s)) => frames.push_back((pts as f64 / 1e7, to_frame(&s, w, h, stride)?)),
+                    Some((pts, s)) => frames.push_back((pts as f64 / 1e7, to_frame(&s, w, h, stride, spare())?)),
                 }
             }
             if out.is_some() {
@@ -616,7 +663,7 @@ pub fn filmstrip(path: &Path, count: usize, height: u32) -> Result<Vec<Frame>> {
                     let (mut flags, mut sample) = (0u32, None);
                     reader.ReadSample(vs, 0, None, Some(&mut flags), None, Some(&mut sample))?;
                     if let Some(s) = sample {
-                        frames.push(to_frame(&s, w, h, stride)?);
+                        frames.push(to_frame(&s, w, h, stride, None)?);
                         break;
                     }
                     if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
@@ -632,11 +679,12 @@ pub fn filmstrip(path: &Path, count: usize, height: u32) -> Result<Vec<Frame>> {
     }
 }
 
-/// Copies a decoded RGB32 (BGRX) sample into an RGB frame.
-unsafe fn to_frame(sample: &IMFSample, w: u32, h: u32, stride: i32) -> Result<Frame> {
+/// Copies a decoded RGB32 (BGRX) sample into an RGB frame, reusing `reuse` if it fits. A reused
+/// frame still referenced elsewhere is copied on write, so it is never changed under a reader.
+unsafe fn to_frame(sample: &IMFSample, w: u32, h: u32, stride: i32, reuse: Option<Frame>) -> Result<Frame> {
     unsafe {
         let buf = sample.GetBufferByIndex(0)?;
-        let mut frame = Frame::new(w, h);
+        let mut frame = reuse.filter(|f| (f.width(), f.height()) == (w, h)).unwrap_or_else(|| Frame::new(w, h));
         let dst = frame.make_mut_bytes();
         let copy = |src: *const u8, pitch: i32, dst: &mut [u8]| {
             for y in 0..h as usize {
@@ -765,7 +813,8 @@ mod tests {
         let wall = started.elapsed().as_secs_f64();
         println!("{frames} frames shown, ended after {wall:.2}s wall, last position {last:.2}");
         assert!(duration > 3.0 && frames > 30);
-        // 1 s + 2 s played + 0.5 s paused, plus seek/decode latency.
-        assert!((3.4..5.0).contains(&wall), "wall {wall}");
+        // 1 s + 2 s played + 0.5 s paused, plus seek/decode latency (and up to ~1 s creating the
+        // GPU device on a cold start).
+        assert!((3.4..6.0).contains(&wall), "wall {wall}");
     }
 }

@@ -7,7 +7,8 @@ export global Theme {
     in-out property <bool> animations: true;
 
     out property <[string]> accent-names: ["Yellow", "Orange", "Red", "Pink", "Purple", "Blue", "Teal", "Green"];
-    out property <[color]> accents: [#fbb80b, #ff7a1a, #ef4444, #ec4899, #8b5cf6, #3b82f6, #14b8a6, #22c55e];
+    // Set from Rust (app::ACCENTS, which the tray icon also uses), so the colors live in one place.
+    in-out property <[color]> accents;
     out property <color> accent: accents[accent-index];
     out property <color> accent-hover: light ? accent.darker(0.12) : accent.brighter(0.15);
     out property <color> accent-dim: accent.mix(bg, light ? 0.16 : 0.22);

@@ -11,6 +11,8 @@ use crate::mux::{Clip, Packet};
 pub struct Replay {
     duration: i64,
     video: VecDeque<Packet>,
+    /// Timestamps of the keyframes in `video`, oldest first, so eviction never scans the buffer.
+    keys: VecDeque<i64>,
     audio: Vec<VecDeque<Packet>>,
     bytes: usize,
     pub width: u32,
@@ -24,6 +26,7 @@ impl Replay {
         Self {
             duration: seconds as i64 * 10_000_000,
             video: VecDeque::new(),
+            keys: VecDeque::new(),
             audio: (0..audio_tracks).map(|_| VecDeque::new()).collect(),
             bytes: 0,
             width: 0,
@@ -36,21 +39,22 @@ impl Replay {
     pub fn push_video(&mut self, p: Packet) {
         self.bytes += p.data.len();
         let newest = p.pts;
+        if p.keyframe {
+            self.keys.push_back(p.pts);
+        }
         self.video.push_back(p);
         // Drop the oldest GOP while the following keyframe is still at or before the window start.
-        while let Some(k) = self.video.iter().skip(1).position(|p| p.keyframe).map(|i| i + 1) {
-            if self.video[k].pts > newest - self.duration {
-                break;
-            }
-            for old in self.video.drain(..k) {
-                self.bytes -= old.data.len();
+        loop {
+            // The first keyframe after the oldest packet.
+            let next = if self.video.front().is_some_and(|p| p.keyframe) { self.keys.get(1) } else { self.keys.front() };
+            match next {
+                Some(&k) if k <= newest - self.duration => self.pop_video_before(k),
+                _ => break,
             }
         }
         // Hard memory bound even if keyframes stop arriving: drop the oldest frames
         // (the clip then starts at the next keyframe, or there is nothing to save).
-        while self.video.front().is_some_and(|p| p.pts < newest - 2 * self.duration) {
-            self.bytes -= self.video.pop_front().unwrap().data.len();
-        }
+        self.pop_video_before(newest - 2 * self.duration);
         let oldest = self.video.front().map_or(newest, |p| p.pts);
         for track in &mut self.audio {
             Self::trim(track, oldest, &mut self.bytes);
@@ -62,6 +66,16 @@ impl Replay {
         let cutoff = self.video.front().map_or(p.pts - self.duration, |v| v.pts);
         self.audio[track].push_back(p);
         Self::trim(&mut self.audio[track], cutoff, &mut self.bytes);
+    }
+
+    fn pop_video_before(&mut self, pts: i64) {
+        while self.video.front().is_some_and(|p| p.pts < pts) {
+            let old = self.video.pop_front().unwrap();
+            self.bytes -= old.data.len();
+            if old.keyframe {
+                self.keys.pop_front();
+            }
+        }
     }
 
     fn trim(track: &mut VecDeque<Packet>, cutoff: i64, bytes: &mut usize) {
@@ -85,7 +99,7 @@ impl Replay {
 
     /// Cheap copy of the buffer contents (packet data is reference-counted).
     pub fn clip(&self) -> Option<Clip> {
-        if !self.video.iter().any(|p| p.keyframe) {
+        if self.keys.is_empty() {
             return None;
         }
         Some(Clip {

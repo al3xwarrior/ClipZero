@@ -65,8 +65,8 @@ const CLASS: PCWSTR = w!("ClipZero.Background");
 const HOTKEY_ID: i32 = 1;
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 const ICON_WHITE_PNG: &[u8] = include_bytes!("../assets/icon-white.png");
-/// Theme.accents in ui/widgets.slint, for the tray icon.
-const ACCENTS: [u32; 8] = [0xfbb80b, 0xff7a1a, 0xef4444, 0xec4899, 0x8b5cf6, 0x3b82f6, 0x14b8a6, 0x22c55e];
+/// The accent colors (Settings › Appearance), as 0xRRGGBB: the window's Theme.accents and the tray icon.
+pub(crate) const ACCENTS: [u32; 8] = [0xfbb80b, 0xff7a1a, 0xef4444, 0xec4899, 0x8b5cf6, 0x3b82f6, 0x14b8a6, 0x22c55e];
 
 const ID_SAVE: usize = 10;
 const ID_PAUSE: usize = 11;
@@ -321,9 +321,9 @@ unsafe fn tray_icon(size: i32, accent: u32) -> windows::core::Result<HICON> {
         let dc = GetDC(None);
         let ok = GetDIBits(dc, info.hbmColor, 0, size as u32, Some(px.as_mut_ptr().cast()), &mut bmi, DIB_RGB_COLORS) == size;
         if ok {
-            let tint = |v: u8, shift: u32| (v as u32 * ((rgb >> shift) & 0xff) / 255) as u8;
+            let [_, r, g, b] = rgb.to_be_bytes();
             for p in px.chunks_exact_mut(4) {
-                (p[0], p[1], p[2]) = (tint(p[0], 0), tint(p[1], 8), tint(p[2], 16)); // BGRA
+                (p[0], p[1], p[2]) = (tint(p[0], b), tint(p[1], g), tint(p[2], r)); // BGRA
             }
             SetDIBits(Some(dc), info.hbmColor, 0, size as u32, px.as_ptr().cast(), &bmi, DIB_RGB_COLORS);
         }
@@ -333,6 +333,11 @@ unsafe fn tray_icon(size: i32, accent: u32) -> windows::core::Result<HICON> {
         let _ = DeleteObject(info.hbmMask.into());
         icon
     }
+}
+
+/// One channel of a white-on-transparent pixel in color channel `c`: the tray and window icons.
+pub(crate) fn tint(v: u8, c: u8) -> u8 {
+    (v as u16 * c as u16 / 255) as u8
 }
 
 unsafe fn create_app() -> windows::core::Result<()> {
@@ -746,7 +751,7 @@ impl App {
         let mut rc = RECT::default();
         let visible = unsafe { IsWindowVisible(hwnd).as_bool() && GetClientRect(hwnd, &mut rc).is_ok() };
         if !visible || rc.right < 320 || rc.bottom < 240 {
-            crate::log::debug(format!("{}: window not recordable yet (visible {visible}, {}x{})", game.name, rc.right, rc.bottom));
+            crate::log::debug(format_args!("{}: window not recordable yet (visible {visible}, {}x{})", game.name, rc.right, rc.bottom));
             return;
         }
         self.start_recording(game, pid, hwnd);
@@ -785,7 +790,7 @@ impl App {
             // Developer mode: recording stats every 10 s instead of every minute.
             stats_interval: Duration::from_secs(if s.developer_mode { 10 } else { 60 }),
         };
-        crate::log::debug(format!("session config: {cfg:?}"));
+        crate::log::debug(format_args!("session config: {cfg:?}"));
         self.next_id += 1;
         let id = self.next_id;
         let sink: EventSink = Arc::new(move |e| post_boxed(WM_SESSION_EVENT, (id, e)));
@@ -869,7 +874,7 @@ impl App {
     }
 
     pub(crate) fn save_clip(&mut self) {
-        crate::log::debug(format!("save clip requested (recording: {})", self.rec.is_some()));
+        crate::log::debug(format_args!("save clip requested (recording: {})", self.rec.is_some()));
         // A double press (or a held key) saves one clip, not two nearly identical ones.
         let now = Instant::now();
         if self.last_save_request.is_some_and(|t| now - t < Duration::from_millis(1500)) {

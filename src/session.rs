@@ -155,7 +155,12 @@ fn video_thread(cfg: &SessionConfig, start: Instant, replay: &Mutex<Replay>, sto
     let tick = |n: u64| Duration::from_nanos(n * 1_000_000_000 / fps);
     // Ticks are counted from session start (t0), shared with audio. Skip the ones spent initialising.
     let mut n = (start.elapsed().as_nanos() * fps as u128 / 1_000_000_000) as u64 + 1;
-    let (mut encoded, mut dropped, mut closed_reported) = (0u64, 0u64, false);
+    let (mut encoded, mut dropped, mut repeated, mut closed_reported) = (0u64, 0u64, 0u64, false);
+    // A tick with no new captured frame (static screen, menus, a game below the target fps) is
+    // not encoded again: the previous frame lasts longer instead, since the MP4's durations come
+    // from timestamps. A few frames a second still go out so a saved clip ends close to "now".
+    let max_repeats = (fps / 10).max(1) as u32 - 1;
+    let (mut last_captured, mut repeats) = (0u64, 0u32);
     let mut packets = Vec::new();
     let mut next_stats = Instant::now() + cfg.stats_interval;
     while !stop.load(Ordering::Relaxed) {
@@ -179,12 +184,16 @@ fn video_thread(cfg: &SessionConfig, start: Instant, replay: &Mutex<Replay>, sto
             n = due;
         }
         // Nothing to encode until the first frame arrives (e.g. the window starts minimised).
-        if capture.frames_captured.load(Ordering::Relaxed) > 0 {
+        let captured = capture.frames_captured.load(Ordering::Relaxed);
+        if captured == last_captured && captured > 0 && repeats < max_repeats {
+            repeats += 1;
+            repeated += 1;
+        } else if captured > 0 {
             let pts = (n * 10_000_000 / fps) as i64;
             let duration = ((n + 1) * 10_000_000 / fps) as i64 - pts;
-            let latest = capture.latest.lock().unwrap();
-            if enc.encode(&latest, pts, duration)? {
+            if enc.encode(&capture.latest, pts, duration)? {
                 encoded += 1;
+                (last_captured, repeats) = (captured, 0);
             } else {
                 dropped += 1;
             }
@@ -203,7 +212,7 @@ fn video_thread(cfg: &SessionConfig, start: Instant, replay: &Mutex<Replay>, sto
                 (r.bytes(), r.seconds())
             };
             events(SessionEvent::Stats(format!(
-                "encoded {encoded} dropped {dropped} ({:.2}%) captured {} | cpu {:.2}% ram {:.1} MB private {:.1} MB | buffer {:.1} s {:.1} MB",
+                "encoded {encoded} dropped {dropped} ({:.2}%) repeated {repeated} captured {} | cpu {:.2}% ram {:.1} MB private {:.1} MB | buffer {:.1} s {:.1} MB",
                 dropped as f64 * 100.0 / (encoded + dropped).max(1) as f64,
                 capture.frames_captured.load(Ordering::Relaxed),
                 s.cpu_percent,

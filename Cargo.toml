@@ -13,8 +13,10 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 raw-window-handle = "0.6"
+# For #[implement] (COM callbacks); the same version the windows crate uses.
+windows-core = "0.101"
 # Royalty-free license 2.0: requires the AboutSlint widget in an About screen (Settings > About).
-slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2", "raw-window-handle-06"] }
+slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility", "compat-1-2", "raw-window-handle-06"] }
 windows = { version = "0.101.0", features = [
     "Foundation",
     "Graphics",

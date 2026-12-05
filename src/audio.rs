@@ -21,14 +21,14 @@ use std::{
 use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
-        Foundation::{HANDLE, WAIT_OBJECT_0},
+        Foundation::{HANDLE, PROPERTYKEY, WAIT_OBJECT_0},
         Media::{Audio::*, MediaFoundation::*},
         System::{
             Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ},
             Threading::{CreateEventW, WaitForSingleObject},
         },
     },
-    core::{GUID, Interface, Result},
+    core::{GUID, Interface, PCWSTR, Result},
 };
 
 use crate::{
@@ -113,21 +113,68 @@ pub fn spawn(source: Source, device: Option<String>, track: usize, t0: i64, repl
         .expect("spawn audio thread")
 }
 
+/// Sets a flag when the default device for one direction changes (IMMNotificationClient), so
+/// capture follows it without asking Windows every few seconds.
+#[windows::core::implement(IMMNotificationClient)]
+struct DefaultWatch {
+    flow: EDataFlow,
+    changed: Arc<AtomicBool>,
+}
+
+/// Unregisters the watch when capture from a device ends.
+struct WatchGuard(IMMDeviceEnumerator, IMMNotificationClient);
+
+impl Drop for WatchGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { self.0.UnregisterEndpointNotificationCallback(&self.1) };
+    }
+}
+
+impl DefaultWatch {
+    unsafe fn register(enumerator: &IMMDeviceEnumerator, flow: EDataFlow, changed: Arc<AtomicBool>) -> Result<WatchGuard> {
+        let client: IMMNotificationClient = DefaultWatch { flow, changed }.into();
+        unsafe { enumerator.RegisterEndpointNotificationCallback(&client)? };
+        Ok(WatchGuard(enumerator.clone(), client))
+    }
+}
+
+impl IMMNotificationClient_Impl for DefaultWatch_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
+        if flow == self.flow && role == eConsole {
+            self.changed.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Captures from the chosen (or current default) device until an error, a default-device change, or stop.
 fn capture_device(source: Source, chosen: Option<&str>, feeder: &mut Feeder, stop: &AtomicBool) -> Result<()> {
     unsafe {
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let flow = if source == Source::System { eRender } else { eCapture };
-        let default_id = || -> Result<String> {
-            let id = enumerator.GetDefaultAudioEndpoint(flow, eConsole)?.GetId()?;
-            let s = id.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(id.0 as _));
-            Ok(s)
+        // Following the default device: Windows says when it changes (registered before the
+        // device is opened, so a change in between is not missed).
+        let default_changed = Arc::new(AtomicBool::new(false));
+        let _watch = match chosen {
+            None => Some(DefaultWatch::register(&enumerator, flow, default_changed.clone())?),
+            Some(_) => None,
         };
         // A chosen device that is unplugged fails here: the caller records silence and retries.
-        let (device, device_id) = match chosen {
-            Some(id) => (enumerator.GetDevice(&windows::core::HSTRING::from(id))?, id.to_string()),
-            None => (enumerator.GetDefaultAudioEndpoint(flow, eConsole)?, default_id()?),
+        let device = match chosen {
+            Some(id) => enumerator.GetDevice(&windows::core::HSTRING::from(id))?,
+            None => enumerator.GetDefaultAudioEndpoint(flow, eConsole)?,
         };
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         // Ask Windows to convert whatever the device mix format is to 48 kHz 16-bit stereo.
@@ -152,7 +199,6 @@ fn capture_device(source: Source, chosen: Option<&str>, feeder: &mut Feeder, sto
         client.Start()?;
         let _stop_guard = StopClient(&client);
 
-        let mut last_check = Instant::now();
         let mut silence = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             // Loopback signals nothing while silent, so wake up periodically to fill silence.
@@ -176,12 +222,8 @@ fn capture_device(source: Source, chosen: Option<&str>, feeder: &mut Feeder, sto
                 result?;
             }
             feeder.catch_up();
-            if last_check.elapsed() > Duration::from_secs(2) {
-                last_check = Instant::now();
-                // shortcut: default-device changes are detected by a 2 s check instead of IMMNotificationClient; switch if 2 s of audio from the old device ever matters.
-                if chosen.is_none() && default_id().ok().as_deref() != Some(device_id.as_str()) {
-                    return Ok(());
-                }
+            if default_changed.load(Ordering::Relaxed) {
+                return Ok(());
             }
         }
         Ok(())
@@ -327,7 +369,8 @@ impl Feeder {
     }
 
     fn silence(&mut self, frames: i64) -> Result<()> {
-        let zeros = vec![0i16; AUDIO_RATE as usize / 10 * CHANNELS];
+        static ZEROS: [i16; AUDIO_RATE as usize / 10 * CHANNELS] = [0; AUDIO_RATE as usize / 10 * CHANNELS];
+        let zeros = &ZEROS;
         let mut left = frames as usize * CHANNELS;
         while left > 0 {
             let n = left.min(zeros.len());
