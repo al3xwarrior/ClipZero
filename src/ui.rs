@@ -673,7 +673,7 @@ impl Ui {
         let (start, end) = (w.get_trim_start(), w.get_trim_end());
         let keep: Vec<bool> = w.get_player_tracks().iter().map(|t| t.on).collect();
         if start < 0.0 && end < 0.0 && keep.iter().all(|on| *on) {
-            return self.copy_clips(&[self.player_path.clone()]);
+            return self.copy_clips(std::slice::from_ref(&self.player_path));
         }
         let (start, end) = (start.max(0.0) as f64, if end < 0.0 { w.get_player_duration() as f64 } else { end as f64 });
         let src = self.player_path.clone();

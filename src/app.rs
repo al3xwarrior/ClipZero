@@ -322,7 +322,7 @@ unsafe fn tray_icon(size: i32, accent: u32) -> windows::core::Result<HICON> {
         let ok = GetDIBits(dc, info.hbmColor, 0, size as u32, Some(px.as_mut_ptr().cast()), &mut bmi, DIB_RGB_COLORS) == size;
         if ok {
             let [_, r, g, b] = rgb.to_be_bytes();
-            for p in px.chunks_exact_mut(4) {
+            for p in px.as_chunks_mut::<4>().0 {
                 (p[0], p[1], p[2]) = (tint(p[0], b), tint(p[1], g), tint(p[2], r)); // BGRA
             }
             SetDIBits(Some(dc), info.hbmColor, 0, size as u32, px.as_ptr().cast(), &bmi, DIB_RGB_COLORS);
