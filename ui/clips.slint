@@ -4,7 +4,12 @@ import { ListView } from "std-widgets.slint";
 export struct ClipData {
     path: string,
     title: string,
-    subtitle: string,
+    // Unix seconds (for "5 minutes ago", kept current by Clock.now), and the date shown after a week.
+    created: int,
+    date: string,
+    size: string,
+    // Just saved: glows for a few seconds.
+    fresh: bool,
     duration: string,
     thumb: image,
     // The game's icon, or its first letter when there is none.
@@ -13,6 +18,23 @@ export struct ClipData {
     favorite: bool,
     // Picked for a group action (Ctrl/Shift-click or the check mark).
     selected: bool,
+}
+
+// Relative times like "5 minutes ago" on the clip cards.
+export global Clock {
+    // Unix time in seconds, updated by Rust every 30 s.
+    in-out property <int> now;
+    public pure function ago(created: int, date: string) -> string {
+        let s = max(0, now - created);
+        if (s < 60) { return "just now"; }
+        if (s < 3600) { return Clock.unit(floor(s / 60), "minute"); }
+        if (s < 86400) { return Clock.unit(floor(s / 3600), "hour"); }
+        if (s < 604800) { return Clock.unit(floor(s / 86400), "day"); }
+        return date;
+    }
+    pure function unit(n: int, name: string) -> string {
+        return n + " " + name + (n == 1 ? "" : "s") + " ago";
+    }
 }
 
 export struct ClipRow {
@@ -38,6 +60,15 @@ export global ClipActions {
     callback toggle-favorite(string);
     // Ctrl-click toggles one clip; Shift-click selects the range from the last one.
     callback select(string, bool, bool);
+    // The clip whose title is being renamed on its card ("" = none).
+    in-out property <string> renaming;
+    // Hover preview: the pointer entered (true) or left a card; Rust cycles frames of the
+    // hovered clip through preview-frame.
+    callback hover(string, bool);
+    in-out property <string> preview-path;
+    in-out property <image> preview-frame;
+    // A card was dragged: starts a file drag (drop into Discord, Explorer, a chat).
+    callback drag(string);
 }
 
 export component MenuItem inherits Rectangle {
@@ -63,8 +94,17 @@ export component MenuItem inherits Rectangle {
 
 export component ClipCard inherits Rectangle {
     in property <ClipData> data;
-    callback request-rename(ClipData);
     property <length> thumb-height: self.width * 9 / 16;
+    property <bool> hovered: touch.has-hover || check.has-hover || star.has-hover;
+    changed hovered => { ClipActions.hover(root.data.path, root.hovered); }
+    // A press that moved far enough became a file drag, so its release is not a click.
+    property <bool> dragged;
+    property <string> subtitle: Clock.ago(data.created, data.date) + " · " + data.size;
+    function finish-rename(text: string) {
+        if (ClipActions.renaming != root.data.path) { return; }
+        ClipActions.renaming = "";
+        if (text != "" && text != root.data.title) { ClipActions.rename(root.data.path, text); }
+    }
     // Where the actions menu opens: under the ... button, or where the clip was right-clicked.
     property <length> menu-x: self.width - 216px;
     property <length> menu-y: self.height - 14px;
@@ -74,16 +114,27 @@ export component ClipCard inherits Rectangle {
     height: thumb-height + 62px;
     border-radius: Theme.radius;
     background: data.selected ? Theme.accent-dim : touch.has-hover ? Theme.card-hover : Theme.card;
-    border-width: data.selected ? 2px : 1px;
-    border-color: data.selected || touch.has-hover ? Theme.accent : Theme.border;
+    border-width: data.selected || data.fresh ? 2px : 1px;
+    border-color: data.selected || data.fresh || touch.has-hover ? Theme.accent : Theme.border;
+    drop-shadow-blur: data.fresh ? 18px : 0px;
+    drop-shadow-color: data.fresh ? Theme.accent : transparent;
     animate background, border-color { duration: Theme.fast; }
+    animate drop-shadow-blur, drop-shadow-color { duration: Theme.slow * 3; }
     accessible-role: button;
-    accessible-label: data.title + ", " + data.duration + ", " + data.subtitle + (data.favorite ? ", starred" : "") + (data.selected ? ", selected" : "");
+    accessible-label: data.title + ", " + data.duration + ", " + root.subtitle + (data.favorite ? ", starred" : "") + (data.selected ? ", selected" : "");
     accessible-action-default => { ClipActions.play(data.path); }
     touch := TouchArea {
         mouse-cursor: pointer;
+        moved => {
+            if (self.pressed && !root.dragged && (abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px)) {
+                root.dragged = true;
+                ClipActions.drag(root.data.path);
+            }
+        }
         clicked => {
-            if (root.select-click) {
+            if (root.dragged) {
+                root.dragged = false;
+            } else if (root.select-click) {
                 root.select-click = false;
                 ClipActions.select(root.data.path, !root.select-shift, root.select-shift);
             } else {
@@ -92,6 +143,7 @@ export component ClipCard inherits Rectangle {
         }
         pointer-event(e) => {
             if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                root.dragged = false;
                 root.select-click = e.modifiers.control || e.modifiers.shift;
                 root.select-shift = e.modifiers.shift;
             }
@@ -120,6 +172,13 @@ export component ClipCard inherits Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             animate width, height { duration: Theme.slow; easing: ease-out; }
+        }
+        // Hover preview: a few frames from across the clip, flipped through by Rust.
+        if root.hovered && ClipActions.preview-path == root.data.path: Image {
+            source: ClipActions.preview-frame;
+            image-fit: cover;
+            width: parent.width;
+            height: parent.height;
         }
         Rectangle {
             x: 10px;
@@ -159,18 +218,18 @@ export component ClipCard inherits Rectangle {
             }
         }
         star := TouchArea {
-            x: parent.width - 34px;
+            x: parent.width - 40px;
             y: 8px;
-            width: 26px;
-            height: 26px;
+            width: 32px;
+            height: 32px;
             mouse-cursor: pointer;
             clicked => { ClipActions.toggle-favorite(root.data.path); }
             Rectangle {
-                border-radius: 13px;
+                border-radius: 16px;
                 background: #000000a0;
                 opacity: root.data.favorite || touch.has-hover || check.has-hover || star.has-hover ? 1 : 0;
                 animate opacity { duration: Theme.fast; }
-                Icon { d: Icons.star; width: 14px; height: 14px; color: root.data.favorite ? Theme.accent : star.has-hover ? white : #ffffffa0; }
+                Icon { d: Icons.star; width: 20px; height: 20px; color: root.data.favorite ? Theme.accent : star.has-hover ? white : #ffffffa0; }
             }
         }
     }
@@ -185,8 +244,37 @@ export component ClipCard inherits Rectangle {
             alignment: center;
             spacing: 2px;
             horizontal-stretch: 1;
-            Text { text: root.data.title; color: Theme.text; font-size: 13.5px; font-weight: 600; overflow: elide; }
-            Text { text: root.data.subtitle; color: Theme.muted; font-size: 12px; overflow: elide; }
+            if ClipActions.renaming != root.data.path: Text { text: root.data.title; color: Theme.text; font-size: 13.5px; font-weight: 600; overflow: elide; }
+            // Renaming in place (F2 or Rename…): Enter or clicking away saves, Esc cancels.
+            if ClipActions.renaming == root.data.path: FocusScope {
+                height: 22px;
+                key-pressed(e) => {
+                    if (e.text == Key.Escape) { ClipActions.renaming = ""; return accept; }
+                    reject
+                }
+                Rectangle {
+                    background: Theme.field;
+                    border-radius: 4px;
+                    border-width: 1px;
+                    border-color: Theme.accent;
+                    name := TextInput {
+                        x: 5px;
+                        width: parent.width - 10px;
+                        text: root.data.title;
+                        color: Theme.text;
+                        font-size: 13.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        single-line: true;
+                        accessible-role: text-input;
+                        accessible-label: "Clip name";
+                        init => { self.focus(); self.select-all(); }
+                        accepted => { root.finish-rename(self.text); }
+                        changed has-focus => { if (!self.has-focus) { root.finish-rename(self.text); } }
+                    }
+                }
+            }
+            Text { text: root.subtitle; color: Theme.muted; font-size: 12px; overflow: elide; }
         }
         IconButton {
             y: (parent.height - self.height) / 2;
@@ -218,7 +306,7 @@ export component ClipCard inherits Rectangle {
                 MenuItem { text: "Copy clip"; icon: Icons.file; clicked => { ClipActions.copy(root.data.path); menu.close(); } }
                 MenuItem { text: "Upload"; icon: Icons.upload; clicked => { ClipActions.upload(root.data.path); menu.close(); } }
                 MenuItem { text: "Open file location"; icon: Icons.folder; clicked => { ClipActions.show-in-folder(root.data.path); menu.close(); } }
-                MenuItem { text: "Rename…"; icon: Icons.pencil; clicked => { root.request-rename(root.data); menu.close(); } }
+                MenuItem { text: "Rename…"; icon: Icons.pencil; clicked => { menu.close(); ClipActions.renaming = root.data.path; } }
                 MenuItem { text: "Move to Recycle Bin"; icon: Icons.trash; danger: true; clicked => { ClipActions.delete(root.data.path); menu.close(); } }
             }
         }
@@ -232,7 +320,6 @@ export component ClipGrid inherits Rectangle {
     // Leaves room for the list's scroll bar.
     property <length> inner-width: scrolls ? self.width - 16px : self.width;
     out property <int> columns: max(1, floor((inner-width + gap) / (250px + gap)));
-    callback request-rename(ClipData);
     property <length> gap: 14px;
     property <length> card-width: (inner-width - (columns - 1) * gap) / columns;
     if scrolls: ListView {
@@ -240,7 +327,7 @@ export component ClipGrid inherits Rectangle {
             spacing: root.gap;
             padding-bottom: root.gap;
             alignment: start;
-            for clip in row.clips: ClipCard { width: root.card-width; data: clip; request-rename(c) => { root.request-rename(c); } }
+            for clip in row.clips: ClipCard { width: root.card-width; data: clip; }
         }
     }
     if !scrolls: VerticalLayout {
@@ -249,7 +336,7 @@ export component ClipGrid inherits Rectangle {
             spacing: root.gap;
             padding-bottom: root.gap;
             alignment: start;
-            for clip in row.clips: ClipCard { width: root.card-width; data: clip; request-rename(c) => { root.request-rename(c); } }
+            for clip in row.clips: ClipCard { width: root.card-width; data: clip; }
         }
     }
 }

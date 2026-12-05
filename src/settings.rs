@@ -81,7 +81,6 @@ pub struct Settings {
     pub clips_dir: PathBuf,
     pub launch_on_startup: bool,
     pub notifications: bool,
-    pub detect_games: bool,
     /// Games to record in addition to the built-in list.
     pub custom_games: Vec<Game>,
     /// Executable names (e.g. "javaw.exe") never to record.
@@ -125,6 +124,8 @@ pub struct Settings {
     pub cleanup_gb: u32,
     /// Storage cleanup: clips older than this many days go to the Recycle Bin (0 = never).
     pub cleanup_days: u32,
+    /// Developer mode: more detail in the log (detection, recording settings, playback).
+    pub developer_mode: bool,
 }
 
 impl Default for Settings {
@@ -144,7 +145,6 @@ impl Default for Settings {
             clips_dir: videos_dir().join("ClipZero"),
             launch_on_startup: false,
             notifications: true,
-            detect_games: true,
             custom_games: Vec::new(),
             excluded_games: Vec::new(),
             close_hint_shown: false,
@@ -168,6 +168,7 @@ impl Default for Settings {
             save_sound: true,
             cleanup_gb: 0,
             cleanup_days: 0,
+            developer_mode: false,
         }
     }
 }

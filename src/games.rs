@@ -66,7 +66,10 @@ impl Detector {
         let exe = process_exe(pid)?;
         let mut title = [0u16; 256];
         let len = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
-        self.find(&exe, &String::from_utf16_lossy(&title[..len])).map(|g| (g.clone(), pid))
+        let found = self.find(&exe, &String::from_utf16_lossy(&title[..len])).map(|g| (g.clone(), pid));
+        // The exe only: window titles (browser tabs, chats) stay out of the log.
+        crate::log::debug(format!("foreground: {exe} -> {}", found.as_ref().map_or("not a game", |(g, _)| g.name.as_str())));
+        found
     }
 }
 

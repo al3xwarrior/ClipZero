@@ -1,10 +1,32 @@
 //! Minimal append-only log file (`%APPDATA%\ClipZero\clipzero.log`), local only.
 
-use std::{fs::File, io::Write, path::Path, sync::Mutex};
+use std::{
+    fs::File,
+    io::Write,
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 static FILE: Mutex<Option<File>> = Mutex::new(None);
+/// Developer mode (Settings › About): [`debug`] lines are written too.
+static DEBUG: AtomicBool = AtomicBool::new(false);
+
+pub fn set_debug(on: bool) {
+    DEBUG.store(on, Ordering::Relaxed);
+}
+
+/// A detail line, written only in developer mode.
+pub fn debug(msg: impl std::fmt::Display) {
+    if DEBUG.load(Ordering::Relaxed) {
+        log(format_args!("[dev] {msg}"));
+    }
+}
+
 const MAX_SIZE: u64 = 1 << 20;
 
 /// Opens the log, starting a fresh file once it grows past 1 MB.

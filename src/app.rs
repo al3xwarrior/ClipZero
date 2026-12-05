@@ -23,7 +23,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
+        Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, ReleaseDC, SetDIBits},
         Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup},
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
@@ -64,6 +64,9 @@ const WM_SECOND_INSTANCE: u32 = WM_APP + 6;
 const CLASS: PCWSTR = w!("ClipZero.Background");
 const HOTKEY_ID: i32 = 1;
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+const ICON_WHITE_PNG: &[u8] = include_bytes!("../assets/icon-white.png");
+/// Theme.accents in ui/widgets.slint, for the tray icon.
+const ACCENTS: [u32; 8] = [0xfbb80b, 0xff7a1a, 0xef4444, 0xec4899, 0x8b5cf6, 0x3b82f6, 0x14b8a6, 0x22c55e];
 
 const ID_SAVE: usize = 10;
 const ID_PAUSE: usize = 11;
@@ -209,6 +212,8 @@ pub(crate) struct App {
     detector: Detector,
     rec: Option<Recording>,
     paused: bool,
+    /// When the save hotkey was last pressed, to ignore a double press.
+    last_save_request: Option<Instant>,
     small_icon: HICON,
     large_icon: HICON,
     last_clip: Option<PathBuf>,
@@ -297,6 +302,39 @@ pub fn run() -> i32 {
     }
 }
 
+/// The ClipZero icon at `size` px in an accent color (index into [`ACCENTS`]), for the tray and notifications.
+unsafe fn tray_icon(size: i32, accent: u32) -> windows::core::Result<HICON> {
+    unsafe {
+        let png = |data| CreateIconFromResourceEx(data, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR);
+        // Any failure tinting falls back to the original icon: a missing tint must never stop the app.
+        let Some(&rgb) = ACCENTS.get(accent as usize).filter(|_| accent != 0) else { return png(ICON_PNG) };
+        let Ok(white) = png(ICON_WHITE_PNG) else { return png(ICON_PNG) };
+        let mut info = ICONINFO::default();
+        let got = GetIconInfo(white, &mut info);
+        let _ = DestroyIcon(white);
+        if got.is_err() {
+            return png(ICON_PNG);
+        }
+        let header = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() };
+        let mut bmi = BITMAPINFO { bmiHeader: header, ..Default::default() };
+        let mut px = vec![0u8; size as usize * size as usize * 4];
+        let dc = GetDC(None);
+        let ok = GetDIBits(dc, info.hbmColor, 0, size as u32, Some(px.as_mut_ptr().cast()), &mut bmi, DIB_RGB_COLORS) == size;
+        if ok {
+            let tint = |v: u8, shift: u32| (v as u32 * ((rgb >> shift) & 0xff) / 255) as u8;
+            for p in px.chunks_exact_mut(4) {
+                (p[0], p[1], p[2]) = (tint(p[0], 0), tint(p[1], 8), tint(p[2], 16)); // BGRA
+            }
+            SetDIBits(Some(dc), info.hbmColor, 0, size as u32, px.as_ptr().cast(), &bmi, DIB_RGB_COLORS);
+        }
+        ReleaseDC(None, dc);
+        let icon = if ok { CreateIconIndirect(&info).or_else(|_| png(ICON_PNG)) } else { png(ICON_PNG) };
+        let _ = DeleteObject(info.hbmColor.into());
+        let _ = DeleteObject(info.hbmMask.into());
+        icon
+    }
+}
+
 unsafe fn create_app() -> windows::core::Result<()> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -307,10 +345,10 @@ unsafe fn create_app() -> windows::core::Result<()> {
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, w!("ClipZero"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(instance.into()), None)?;
         MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
-        let icon = |size: i32| CreateIconFromResourceEx(ICON_PNG, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR);
-        let small_icon = icon(GetSystemMetrics(SM_CXSMICON))?;
-        let large_icon = icon(GetSystemMetrics(SM_CXICON))?;
         let (mut settings, settings_error) = Settings::load();
+        crate::log::set_debug(settings.developer_mode);
+        let small_icon = tray_icon(GetSystemMetrics(SM_CXSMICON), settings.accent)?;
+        let large_icon = tray_icon(GetSystemMetrics(SM_CXICON), settings.accent)?;
         // The Run key is the truth at startup: the installer or the user may have changed it.
         if settings_error.is_none() && settings.launch_on_startup != autostart::is_enabled() {
             settings.launch_on_startup = !settings.launch_on_startup;
@@ -333,6 +371,7 @@ unsafe fn create_app() -> windows::core::Result<()> {
             settings,
             rec: None,
             paused: false,
+            last_save_request: None,
             small_icon,
             large_icon,
             last_clip: None,
@@ -532,7 +571,6 @@ impl App {
         match (&self.rec, self.paused) {
             (_, true) => "Paused".into(),
             (Some(r), _) => format!("Recording {}", r.game.name),
-            (None, _) if !self.settings.detect_games => "Game detection is off".into(),
             (None, _) => "Waiting for a game".into(),
         }
     }
@@ -544,7 +582,15 @@ impl App {
         }
         let dir_changed = new.clips_dir != self.settings.clips_dir;
         let cleanup_changed = dir_changed || (new.cleanup_gb, new.cleanup_days) != (self.settings.cleanup_gb, self.settings.cleanup_days);
+        if new.developer_mode != self.settings.developer_mode {
+            crate::log::set_debug(new.developer_mode);
+            log(format!("developer mode {}", if new.developer_mode { "on" } else { "off" }));
+        }
+        let accent_changed = new.accent != self.settings.accent;
         self.settings = new;
+        if accent_changed {
+            self.set_tray_icons();
+        }
         if cleanup_changed {
             self.cleanup_storage();
         }
@@ -562,10 +608,9 @@ impl App {
                 ui.sync();
             }
         }
-        // Stop recording a game that was just excluded (or detection turned off);
-        // start recording one that just became recordable.
+        // Stop recording a game that was just excluded; start recording one that just became recordable.
         if let Some(r) = &self.rec
-            && (!self.settings.detect_games || self.detector.match_window(HWND(r.hwnd as _)).is_none())
+            && self.detector.match_window(HWND(r.hwnd as _)).is_none()
         {
             self.stop_recording("no longer selected");
         }
@@ -657,7 +702,7 @@ impl App {
     }
 
     fn on_foreground(&mut self, hwnd: HWND) {
-        if self.paused || !self.settings.detect_games || hwnd.is_invalid() {
+        if self.paused || hwnd.is_invalid() {
             return;
         }
         self.match_foreground(hwnd);
@@ -701,6 +746,7 @@ impl App {
         let mut rc = RECT::default();
         let visible = unsafe { IsWindowVisible(hwnd).as_bool() && GetClientRect(hwnd, &mut rc).is_ok() };
         if !visible || rc.right < 320 || rc.bottom < 240 {
+            crate::log::debug(format!("{}: window not recordable yet (visible {visible}, {}x{})", game.name, rc.right, rc.bottom));
             return;
         }
         self.start_recording(game, pid, hwnd);
@@ -736,8 +782,10 @@ impl App {
             system_device: s.system_audio_device.clone(),
             microphone_device: s.microphone_device.clone(),
             encoder: s.encoder.clone(),
-            stats_interval: Duration::from_secs(60),
+            // Developer mode: recording stats every 10 s instead of every minute.
+            stats_interval: Duration::from_secs(if s.developer_mode { 10 } else { 60 }),
         };
+        crate::log::debug(format!("session config: {cfg:?}"));
         self.next_id += 1;
         let id = self.next_id;
         let sink: EventSink = Arc::new(move |e| post_boxed(WM_SESSION_EVENT, (id, e)));
@@ -821,6 +869,13 @@ impl App {
     }
 
     pub(crate) fn save_clip(&mut self) {
+        crate::log::debug(format!("save clip requested (recording: {})", self.rec.is_some()));
+        // A double press (or a held key) saves one clip, not two nearly identical ones.
+        let now = Instant::now();
+        if self.last_save_request.is_some_and(|t| now - t < Duration::from_millis(1500)) {
+            return crate::log::debug("save ignored: pressed again within 1.5 s");
+        }
+        self.last_save_request = Some(now);
         let Some(r) = &self.rec else {
             let why = if self.paused { "Recording is paused." } else { "No game detected. You can add games on the Games page." };
             return self.notify("Not recording", why, true);
@@ -867,6 +922,9 @@ impl App {
                 self.notify("Clip saved", &body, false);
                 self.cleanup_storage();
                 if let Some(ui) = &self.ui {
+                    if let Some(p) = &self.last_clip {
+                        ui.highlight(p);
+                    }
                     ui.sync();
                     ui.toast(&format!("Clip saved: {} · {:.0} s", c.game, c.seconds));
                 }
@@ -1063,6 +1121,31 @@ impl App {
         NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: 1, ..Default::default() }
     }
 
+    /// Recolors the tray and notification icons after the accent changed.
+    fn set_tray_icons(&mut self) {
+        let accent = self.settings.accent;
+        let icons = unsafe { (tray_icon(GetSystemMetrics(SM_CXSMICON), accent), tray_icon(GetSystemMetrics(SM_CXICON), accent)) };
+        let (small, large) = match icons {
+            (Ok(s), Ok(l)) => (s, l),
+            (s, l) => {
+                for icon in [s, l].into_iter().flatten() {
+                    let _ = unsafe { DestroyIcon(icon) };
+                }
+                return;
+            }
+        };
+        let old = [std::mem::replace(&mut self.small_icon, small), std::mem::replace(&mut self.large_icon, large)];
+        let mut nid = self.icon_data();
+        nid.uFlags = NIF_ICON;
+        nid.hIcon = small;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            for icon in old {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
+
     fn add_tray_icon(&self) {
         let mut nid = self.icon_data();
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
@@ -1094,7 +1177,6 @@ impl App {
                 (_, true, _) => (2, "Resume from Home or the tray".to_string()),
                 (Some(_), ..) => (1, format!("Press {} to clip", self.settings.hotkey)),
                 (None, _, Some(p)) => (3, p.clone()),
-                (None, ..) if !self.settings.detect_games => (0, "Turn it on in Settings".to_string()),
                 (None, ..) => (0, "Start a game to record".to_string()),
             };
             ui.set_status(kind, &self.status(), &detail, self.rec.as_ref().filter(|_| !self.paused).map(|r| (r.game.name.as_str(), r.started)));

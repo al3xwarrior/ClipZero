@@ -1,11 +1,11 @@
 import { Theme, Icons, Icon, Card, CardTitle, Button, IconButton, Switch, Dropdown, SearchBox, SettingRow, GameIcon, PageTransition, TipLayer, Tip } from "widgets.slint";
-import { ClipData, ClipRow, ClipActions, ClipGrid } from "clips.slint";
+import { ClipData, ClipRow, ClipActions, ClipGrid, Clock } from "clips.slint";
 import { PlayerPage, PlayerTrack, Detail } from "player.slint";
 import { StoragePage, ProviderDialog, GameUsage, ProviderRow, UploadRow, ProviderForm } from "storage.slint";
 import { ShareDialog, ShareInfo } from "share.slint";
 import { ScrollView, ListView, LineEdit, AboutSlint, Palette } from "std-widgets.slint";
 
-export { Theme, Palette, ClipActions, PlayerTrack, Detail, GameUsage, ProviderRow, UploadRow, ProviderForm, ShareInfo }
+export { Theme, Palette, ClipActions, Clock, PlayerTrack, Detail, GameUsage, ProviderRow, UploadRow, ProviderForm, ShareInfo }
 
 export struct Stats {
     clips: string,
@@ -43,7 +43,7 @@ export struct UiSettings {
     microphone: bool,
     microphone-device: int,
     hotkey: string,
-    detect-games: bool,
+
     startup: bool,
     notifications: bool,
     clips-dir: string,
@@ -51,6 +51,7 @@ export struct UiSettings {
     delete-after-upload: bool,
     upload-metered: bool,
     check-updates: bool,
+    developer-mode: bool,
     light: bool,
     accent: int,
     animations: bool,
@@ -212,7 +213,10 @@ component EmptyState inherits VerticalLayout {
 
 export component MainWindow inherits Window {
     title: "ClipZero";
-    icon: @image-url("../assets/icon.png");
+    // The window and taskbar icon: icon-white.png tinted with the accent color by ui.rs.
+    in property <image> app-icon: @image-url("../assets/icon.png");
+    out property <image> white-icon: @image-url("../assets/icon-white.png");
+    icon: app-icon;
     // Fits a 1080p screen at 150% scaling (1280x720 logical, minus the taskbar).
     preferred-width: 1180px;
     preferred-height: 640px;
@@ -290,6 +294,7 @@ export component MainWindow inherits Window {
     in property <bool> player-playing;
     in property <float> player-position;
     in property <float> player-duration;
+    in property <float> player-fps: 60;
     in property <[PlayerTrack]> player-tracks;
     in property <[Detail]> player-details;
     in property <string> player-error;
@@ -352,6 +357,7 @@ export component MainWindow inherits Window {
     forward-focus: shortcuts;
     callback player-toggle();
     callback player-seek(float);
+    callback player-seek-text(string);
     callback player-track(int, bool);
     callback player-mute(bool);
     callback player-trim(float, float, bool);
@@ -378,8 +384,6 @@ export component MainWindow inherits Window {
     callback form-sign-in();
     callback form-cancel();
 
-    property <string> rename-path;
-    property <string> rename-text;
     property <bool> capturing-hotkey;
     // The sidebar shows only icons in a narrow window.
     property <bool> compact: root.width < 1000px;
@@ -391,10 +395,10 @@ export component MainWindow inherits Window {
     }
 
     function start-rename(clip: ClipData) {
-        rename-path = clip.path;
-        rename-text = clip.title;
-        rename-popup.show();
+        ClipActions.renaming = clip.path;
     }
+    // Bumped by Ctrl+F to focus the search box.
+    property <int> search-focus;
 
     // Window-wide shortcuts: key presses that no control handles bubble up to here.
     shortcuts := FocusScope {
@@ -403,6 +407,7 @@ export component MainWindow inherits Window {
         KeyBinding { keys: @keys(Control + "="); activated => { root.zoom(1); } }
         KeyBinding { keys: @keys(Control + "-"); activated => { root.zoom(-1); } }
         KeyBinding { keys: @keys(Control + "0"); activated => { root.zoom(0); } }
+        KeyBinding { keys: @keys(Control + F); activated => { if (root.page == 0) { root.select-clear(); root.search-focus += 1; } } }
         // Clip list: arrows move the selection; Enter plays, F2 renames, Delete deletes, Ctrl+A / Ctrl+C.
         key-pressed(e) => {
             if (root.page != 0) { return reject; }
@@ -435,7 +440,7 @@ export component MainWindow inherits Window {
                     padding-bottom: root.compact ? 18px : 22px;
                     spacing: 6px;
                     alignment: center;
-                    Image { source: @image-url("../assets/logo.png"); height: root.compact ? 36px : 46px; image-fit: contain; animate height { duration: Theme.slow; } }
+                    Image { source: @image-url("../assets/logo-white.png"); colorize: Theme.accent; height: root.compact ? 36px : 46px; image-fit: contain; animate height { duration: Theme.slow; } }
                     if !root.compact: Text { text: "ClipZero"; color: Theme.text; font-size: 20px; font-weight: 800; horizontal-alignment: center; }
                 }
                 NavItem { text: "Home"; icon: Icons.home; compact: root.compact; selected: root.page == 0; clicked => { root.page = 0; } }
@@ -539,6 +544,7 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                             min-width: 140px;
                             placeholder: "Search your clips…";
+                            focus-request: root.search-focus;
                             text <=> root.search;
                             edited => { root.filter-changed(); }
                         }
@@ -576,7 +582,7 @@ export component MainWindow inherits Window {
                             border-color: root.favorites-only ? Theme.accent : Theme.border;
                             IconButton {
                                 icon: Icons.star;
-                                size: 16px;
+                                size: 18px;
                                 icon-color: root.favorites-only ? Theme.accent : Theme.muted;
                                 label: root.favorites-only ? "Show all clips" : "Show starred clips only";
                                 clicked => { root.favorites-only = !root.favorites-only; root.filter-changed(); }
@@ -593,7 +599,6 @@ export component MainWindow inherits Window {
                         rows: root.library-rows;
                         init => { root.columns-changed(self.columns); }
                         changed columns => { root.columns-changed(self.columns); }
-                        request-rename(c) => { root.start-rename(c); }
                     }
                 }
             }
@@ -614,11 +619,7 @@ export component MainWindow inherits Window {
                             clicked => { root.add-game(); }
                         }
                     }
-                    if !root.settings.detect-games: Card {
-                        height: 48px;
-                        background: Theme.accent-dim;
-                        Text { x: 16px; text: "Automatic game detection is off (Settings › Game Detection), so nothing is recorded."; color: Theme.text; font-size: 13px; vertical-alignment: center; }
-                    }
+
                     Card {
                         vertical-stretch: 1;
                         ListView {
@@ -855,22 +856,6 @@ export component MainWindow inherits Window {
                             VerticalLayout {
                                 padding: 18px;
                                 spacing: 10px;
-                                CardTitle { text: "Game Detection"; icon: Icons.gamepad; }
-                                SettingRow {
-                                    label: "Automatically detect games";
-                                    hint: "Records only while a known game is in front. No injection into games.";
-                                    Switch { y: (parent.height - self.height) / 2; label: "Automatically detect games"; checked: root.settings.detect-games; toggled(on) => { root.settings.detect-games = on; root.settings-changed(); } }
-                                }
-                                SettingRow {
-                                    label: "Game list";
-                                    Button { text: "Manage games"; icon: Icons.gamepad; tooltip: "See, turn off or add the games ClipZero records"; clicked => { root.page = 2; } }
-                                }
-                            }
-                        }
-                        Card {
-                            VerticalLayout {
-                                padding: 18px;
-                                spacing: 10px;
                                 CardTitle { text: "Keybinds"; icon: Icons.keyboard; }
                                 SettingRow {
                                     label: "Quick Clip (save the last moments)";
@@ -969,6 +954,11 @@ export component MainWindow inherits Window {
                                     hint: "Asks clipzero.app once a day. Nothing about you or your clips is sent. Updates install only when you click Update.";
                                     Switch { y: (parent.height - self.height) / 2; label: "Check for updates automatically"; checked: root.settings.check-updates; toggled(on) => { root.settings.check-updates = on; root.settings-changed(); } }
                                 }
+                                SettingRow {
+                                    label: "Developer mode";
+                                    hint: "Writes more detail to the log: game detection, recording settings and stats every 10 s, playback. Useful when reporting a problem.";
+                                    Switch { y: (parent.height - self.height) / 2; label: "Developer mode"; checked: root.settings.developer-mode; toggled(on) => { root.settings.developer-mode = on; root.settings-changed(); } }
+                                }
                                 if root.update-version != "": Text { text: "What's new in " + root.update-version + ": " + root.update-notes; color: Theme.text; font-size: 13px; wrap: word-wrap; }
                                 HorizontalLayout {
                                     spacing: 8px;
@@ -1054,6 +1044,7 @@ export component MainWindow inherits Window {
                     playing: root.player-playing;
                     position: root.player-position;
                     duration: root.player-duration;
+                    fps: root.player-fps;
                     tracks: root.player-tracks;
                     details: root.player-details;
                     error: root.player-error;
@@ -1066,6 +1057,7 @@ export component MainWindow inherits Window {
                     close => { root.page = root.return-page; }
                     toggle => { root.player-toggle(); }
                     seek(t) => { root.player-seek(t); }
+                    seek-text(t) => { root.player-seek-text(t); }
                     track-toggled(i, on) => { root.player-track(i, on); }
                     mute-toggled(m) => { root.player-mute(m); }
                     save-trim(a, b, replace) => { root.player-trim(a, b, replace); }
@@ -1198,38 +1190,6 @@ export component MainWindow inherits Window {
                             Button { text: "Browse for .exe…"; icon: Icons.folder; tooltip: "The game isn't running? Choose its program file instead"; clicked => { root.process-picker = false; root.browse-exe(); } }
                             Button { text: "Cancel"; clicked => { root.process-picker = false; } }
                         }
-                    }
-                }
-            }
-        }
-
-        rename-popup := PopupWindow {
-            x: (root.width - 420px) / 2;
-            y: (root.height - 170px) / 2;
-            width: 420px;
-            height: 170px;
-            close-policy: close-on-click-outside;
-            Rectangle {
-                background: Theme.popup;
-                border-radius: 10px;
-                border-width: 1px;
-                border-color: Theme.border;
-                drop-shadow-blur: 20px;
-                drop-shadow-color: Theme.shadow;
-                VerticalLayout {
-                    padding: 20px;
-                    spacing: 14px;
-                    Text { text: "Rename clip"; color: Theme.text; font-size: 16px; font-weight: 700; }
-                    rename-edit := LineEdit {
-                        text: root.rename-text;
-                        init => { self.focus(); self.select-all(); }
-                        accepted(text) => { ClipActions.rename(root.rename-path, text); rename-popup.close(); }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: end;
-                        Button { text: "Cancel"; clicked => { rename-popup.close(); } }
-                        Button { text: "Rename"; primary: true; clicked => { ClipActions.rename(root.rename-path, rename-edit.text); rename-popup.close(); } }
                     }
                 }
             }

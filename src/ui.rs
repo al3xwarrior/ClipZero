@@ -31,22 +31,23 @@ use crate::{
 };
 use windows::{
     Win32::{
-        Foundation::{FILETIME, HWND, SYSTEMTIME},
+        Foundation::{FILETIME, HWND, POINT, SYSTEMTIME},
         Graphics::{
             Dwm::{DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
-            Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, ReleaseDC},
+            Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, ReleaseDC, ScreenToClient},
         },
         Storage::{EnhancedStorage::PKEY_FileDescription, FileSystem::GetDiskFreeSpaceExW},
         System::{
-            Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree},
+            Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, IDataObject},
+            Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, OleInitialize},
             Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
         },
         UI::{
             Shell::{
-                Common::COMDLG_FILTERSPEC, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName,
+                BHID_DataObject, Common::{COMDLG_FILTERSPEC, ITEMIDLIST}, FOS_PICKFOLDERS, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName,
                 SIGDN_FILESYSPATH, SIIGBF, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY, ShellExecuteW,
             },
-            WindowsAndMessaging::{SW_SHOWNORMAL, SetForegroundWindow},
+            WindowsAndMessaging::{GetCursorPos, SW_SHOWNORMAL, SetForegroundWindow},
         },
     },
     core::{BOOL, HSTRING, w},
@@ -71,6 +72,9 @@ const THUMB_SIZE: (i32, i32) = (400, 225);
 const ICON_SIZE: i32 = 64;
 /// Frames in the editor's trim strip.
 const STRIP_FRAMES: usize = 10;
+/// Frames in a card's hover preview, and how many clips' previews are kept.
+const PREVIEW_FRAMES: usize = 8;
+const PREVIEW_CACHE: usize = 8;
 const PAGE_PLAYER: i32 = 5;
 /// Storage cleanup choices, as the Storage page lists them (0 = off).
 const CLEANUP_GB: [u32; 6] = [0, 10, 25, 50, 100, 250];
@@ -99,6 +103,8 @@ pub struct Ui {
     /// Set to stop a Google sign-in that is waiting for the browser.
     sign_in_cancel: Arc<AtomicBool>,
     light: bool,
+    /// The accent the window icon was last tinted with.
+    icon_accent: Option<u32>,
     /// The clip in the Compress & Share dialog, while it is open.
     share: Option<ShareCtx>,
     /// The last deleted clips, while their delete can be undone (Ctrl+Z or the toast's Undo).
@@ -113,6 +119,25 @@ pub struct Ui {
     zoom: f32,
     /// Stops the running microphone test.
     mic_test_stop: Option<Arc<AtomicBool>>,
+    /// Keeps Clock.now current, for "5 minutes ago" on the cards.
+    now_timer: Timer,
+    /// Ends the highlight of a just-saved clip.
+    fresh_timer: Timer,
+    preview: Preview,
+}
+
+/// Hover preview on the clip cards: frames from across the hovered clip, flipped through.
+#[derive(Default)]
+struct Preview {
+    /// The hovered clip.
+    path: Option<PathBuf>,
+    /// A short wait first, so sweeping the pointer across cards decodes nothing.
+    delay: Timer,
+    flip: Timer,
+    /// The clip being decoded (one at a time).
+    loading: Option<PathBuf>,
+    /// Recently previewed clips, newest last.
+    cache: Vec<(PathBuf, Rc<[Image]>)>,
 }
 
 impl Drop for Ui {
@@ -244,6 +269,26 @@ impl Ui {
             })
         });
         actions.on_select(|path, ctrl, shift| with_ui(move |ui| ui.select(PathBuf::from(path.as_str()), ctrl, shift)));
+        // Deferred: these fire from property changes and pointer moves, inside Slint's own event handling.
+        actions.on_hover(|path, on| {
+            let path = PathBuf::from(path.as_str());
+            Timer::single_shot(Duration::ZERO, move || with_ui(move |ui| ui.hover(path, on)));
+        });
+        actions.on_drag(|path| {
+            let path = PathBuf::from(path.as_str());
+            Timer::single_shot(Duration::ZERO, move || {
+                // The drag loop runs outside the app borrow: it dispatches the tray window's
+                // messages (hotkey, clip saved), which need the app.
+                let job = Rc::new(RefCell::new(None));
+                let out = job.clone();
+                with_ui(move |ui| *out.borrow_mut() = ui.drag_start(path));
+                let Some((owner, paths, window)) = job.take() else { return };
+                if let Err(e) = drag_files(owner, &paths) {
+                    log::log(format!("drag failed: {e}"));
+                }
+                release_pointer(&window, owner);
+            });
+        });
         window.on_select_all(|| with_ui(|ui| ui.set_selection(ui.library_grid.clips.borrow().iter().map(|c| c.path.clone()).collect())));
         window.on_select_clear(|| with_ui(|ui| ui.set_selection(HashSet::new())));
         window.on_select_move(|dx, dy| with_ui(move |ui| ui.select_move(dx as isize + dy as isize * ui.library_grid.columns.get() as isize)));
@@ -264,7 +309,17 @@ impl Ui {
                 ui.library.send(Command::Favorite(sel, on));
             })
         });
-        window.on_player_copy(|| with_ui(|ui| ui.copy_clips(&[ui.player_path.clone()])));
+        window.on_player_copy(|| with_ui(|ui| ui.player_copy()));
+        window.on_player_seek_text(|t| {
+            with_ui(move |ui| match parse_time(&t) {
+                Some(secs) => {
+                    let secs = secs.min(ui.window.get_player_duration() as f64);
+                    ui.window.set_player_position(secs as f32);
+                    ui.send_player(player::Command::Seek(secs));
+                }
+                None => ui.toast("Type a time like 1:05, 65 or 1:05.5"),
+            })
+        });
         actions.on_share(|path| with_app(move |a| a.open_share(PathBuf::from(path.as_str()), 0.0, 0.0, Vec::new())));
         window.on_player_share(|| {
             with_app(|a| {
@@ -466,6 +521,7 @@ impl Ui {
             player_gen: 0,
             sign_in_cancel: Arc::new(AtomicBool::new(false)),
             light: false,
+            icon_accent: None,
             share: None,
             pending_delete: Vec::new(),
             anchor: None,
@@ -474,7 +530,17 @@ impl Ui {
             processes: Rc::new(VecModel::default()),
             zoom: settings.zoom,
             mic_test_stop: None,
+            now_timer: Timer::default(),
+            fresh_timer: Timer::default(),
+            preview: Preview::default(),
         };
+        ui.window.global::<Clock>().set_now(unix_now() as i32);
+        let weak = ui.window.as_weak();
+        ui.now_timer.start(TimerMode::Repeated, Duration::from_secs(30), move || {
+            if let Some(w) = weak.upgrade() {
+                w.global::<Clock>().set_now(unix_now() as i32);
+            }
+        });
         ui.window.set_processes(ModelRc::from(ui.processes.clone()));
         ui.load_settings(settings);
         ui.sync();
@@ -598,6 +664,123 @@ impl Ui {
         }
     }
 
+    /// The editor's Copy: with a trim selection or a muted track, copies just that version
+    /// (cut without re-encoding into a temporary folder), else the clip itself.
+    fn player_copy(&self) {
+        let w = &self.window;
+        let (start, end) = (w.get_trim_start(), w.get_trim_end());
+        let keep: Vec<bool> = w.get_player_tracks().iter().map(|t| t.on).collect();
+        if start < 0.0 && end < 0.0 && keep.iter().all(|on| *on) {
+            return self.copy_clips(&[self.player_path.clone()]);
+        }
+        let (start, end) = (start.max(0.0) as f64, if end < 0.0 { w.get_player_duration() as f64 } else { end as f64 });
+        let src = self.player_path.clone();
+        let dir = share::cache_dir().with_file_name("Copies");
+        let dst = dir.join(format!("{} (trimmed).mp4", src.file_stem().unwrap_or_default().to_string_lossy()));
+        self.toast("Preparing the selected part…");
+        std::thread::spawn(move || {
+            if let Ok(old) = std::fs::read_dir(&dir) {
+                // An hour old: a fresh one may still be uploading from a paste into Discord.
+                let stale = |e: &std::fs::DirEntry| e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(3600)));
+                old.flatten().filter(stale).for_each(|e| drop(std::fs::remove_file(e.path())));
+            }
+            let result = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| crate::trim::trim(&src, &dst, start, end, &keep).map_err(|e| e.to_string()));
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ui(move |ui| match result {
+                    Ok(_) => ui.copy_clips(&[dst]),
+                    Err(e) => ui.toast(&format!("Could not cut the selected part: {e}")),
+                })
+            });
+        });
+    }
+
+    /// Highlights a just-saved clip for a few seconds.
+    pub fn highlight(&self, path: &Path) {
+        *self.library_grid.fresh.borrow_mut() = Some(path.to_path_buf());
+        self.library_grid.changed(path);
+        let path = path.to_path_buf();
+        self.fresh_timer.start(TimerMode::SingleShot, Duration::from_secs(5), move || {
+            let path = path.clone();
+            with_ui(move |ui| {
+                ui.library_grid.fresh.take();
+                ui.library_grid.changed(&path);
+            })
+        });
+    }
+
+    /// The pointer entered or left a clip card.
+    fn hover(&mut self, path: PathBuf, on: bool) {
+        let p = &mut self.preview;
+        if !on && p.path.as_ref() != Some(&path) {
+            return; // left a card after already entering the next one
+        }
+        p.flip.stop();
+        p.path = on.then_some(path);
+        if on {
+            p.delay.start(TimerMode::SingleShot, Duration::from_millis(350), || with_ui(|ui| ui.start_preview()));
+        } else {
+            p.delay.stop();
+        }
+        self.window.global::<ClipActions>().set_preview_path("".into());
+    }
+
+    /// Stops the preview when its card goes away without a pointer exit (the list was rebuilt,
+    /// or the clip was opened), so the timers do not run on for nothing.
+    fn stop_preview(&mut self) {
+        if let Some(path) = self.preview.path.clone() {
+            self.hover(path, false);
+        }
+    }
+
+    fn start_preview(&mut self) {
+        let Some(path) = self.preview.path.clone() else { return };
+        if let Some((_, frames)) = self.preview.cache.iter().find(|(p, _)| *p == path) {
+            return self.show_preview(&path, frames.clone());
+        }
+        if self.preview.loading.is_some() {
+            return; // picked up when that one finishes
+        }
+        self.preview.loading = Some(path.clone());
+        std::thread::spawn(move || {
+            let frames = player::filmstrip(&path, PREVIEW_FRAMES, 180).unwrap_or_default();
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ui(move |ui| {
+                    ui.preview.loading = None;
+                    // Kept even when empty (an unreadable clip), so it is not decoded again and again.
+                    ui.preview.cache.push((path, frames.into_iter().map(Image::from_rgb8).collect()));
+                    if ui.preview.cache.len() > PREVIEW_CACHE {
+                        ui.preview.cache.remove(0);
+                    }
+                    ui.start_preview(); // whichever clip is hovered now
+                })
+            });
+        });
+    }
+
+    fn show_preview(&self, path: &Path, frames: Rc<[Image]>) {
+        let Some(first) = frames.first() else { return };
+        let actions = self.window.global::<ClipActions>();
+        actions.set_preview_frame(first.clone());
+        actions.set_preview_path(path.to_string_lossy().as_ref().into());
+        let (weak, i) = (self.window.as_weak(), Cell::new(0));
+        self.preview.flip.start(TimerMode::Repeated, Duration::from_millis(450), move || {
+            i.set((i.get() + 1) % frames.len());
+            if let Some(w) = weak.upgrade() {
+                w.global::<ClipActions>().set_preview_frame(frames[i.get()].clone());
+            }
+        });
+    }
+
+    /// A card was dragged: what to drag out of the window (its file, or the whole selection if
+    /// the card is in it), to drop into Discord, Explorer or a chat.
+    fn drag_start(&mut self, path: PathBuf) -> Option<(HWND, Vec<PathBuf>, MainWindow)> {
+        self.hover(path.clone(), false);
+        let owner = hwnd(&self.window)?;
+        let selection = self.selection();
+        let paths = if selection.contains(&path) { selection } else { vec![path] };
+        Some((owner, paths, self.window.clone_strong()))
+    }
+
     /// The selected clips, in the order shown.
     fn selection(&self) -> Vec<PathBuf> {
         let sel = self.library_grid.selected.borrow();
@@ -613,7 +796,7 @@ impl Ui {
         }
         let w = &self.window;
         w.set_selected_count(sel.len() as i32);
-        let one = (sel.len() == 1).then(|| self.library_grid.clips.borrow().iter().find(|c| sel.contains(&c.path)).map(|c| card(c, &self.thumbs, true))).flatten();
+        let one = (sel.len() == 1).then(|| self.library_grid.clips.borrow().iter().find(|c| sel.contains(&c.path)).map(|c| card(c, &self.thumbs, true, false))).flatten();
         w.set_selected_one(one.unwrap_or_default());
     }
 
@@ -775,6 +958,7 @@ impl Ui {
 
     /// Opens `path` on the player page and starts playing.
     fn play(&mut self, path: PathBuf) {
+        self.stop_preview();
         let w = &self.window;
         if w.get_page() != PAGE_PLAYER {
             w.set_return_page(w.get_page());
@@ -822,7 +1006,7 @@ impl Ui {
         // Frames for the trim strip, decoded separately so playback starts at once.
         let strip_path = path.clone();
         std::thread::spawn(move || {
-            let frames = player::filmstrip(&strip_path, STRIP_FRAMES).unwrap_or_default();
+            let frames = player::filmstrip(&strip_path, STRIP_FRAMES, 90).unwrap_or_default();
             let _ = slint::invoke_from_event_loop(move || {
                 with_ui(move |ui| {
                     if ui.player_gen == gen_ {
@@ -841,7 +1025,9 @@ impl Ui {
         }
         let w = &self.window;
         match event {
-            player::Event::Opened { duration, tracks, .. } => {
+            player::Event::Opened { duration, tracks, width, height, fps } => {
+                w.set_player_fps(fps as f32);
+                crate::log::debug(format!("player: {} ({duration:.1} s, {tracks} audio tracks, shown at {width}x{height})", self.player_path.display()));
                 w.set_player_duration(w.get_player_duration().max(duration as f32));
                 let rows: Vec<PlayerTrack> = (0..tracks).map(|i| PlayerTrack { name: track_name(i, tracks).into(), on: true }).collect();
                 w.set_player_tracks(ModelRc::new(VecModel::from(rows)));
@@ -1170,7 +1356,7 @@ impl Ui {
             microphone: s.microphone,
             microphone_device: c.microphone_device.index(&s.microphone_device),
             hotkey: s.hotkey.clone().into(),
-            detect_games: s.detect_games,
+
             startup: s.launch_on_startup,
             notifications: s.notifications,
             clips_dir: s.clips_dir.display().to_string().into(),
@@ -1178,6 +1364,7 @@ impl Ui {
             delete_after_upload: s.delete_after_upload,
             upload_metered: s.upload_on_metered,
             check_updates: s.check_updates,
+            developer_mode: s.developer_mode,
             light: s.light_mode,
             accent: s.accent as i32,
             animations: s.animations,
@@ -1193,6 +1380,11 @@ impl Ui {
         let theme = w.global::<Theme>();
         theme.set_light(s.light_mode);
         theme.set_accent_index(s.accent.min(7) as i32);
+        // Only on a change: Slint re-sends the window icon whenever the image differs.
+        if self.icon_accent != Some(s.accent) {
+            self.icon_accent = Some(s.accent);
+            w.set_app_icon(tinted(&w.get_white_icon(), theme.get_accent()));
+        }
         theme.set_animations(s.animations);
         w.global::<Palette>().set_color_scheme(if s.light_mode { slint::language::ColorScheme::Light } else { slint::language::ColorScheme::Dark });
         self.light = s.light_mode;
@@ -1244,13 +1436,13 @@ impl Ui {
             microphone: u.microphone,
             microphone_device: c.microphone_device.value(u.microphone_device).unwrap_or_else(|| base.microphone_device.clone()),
             hotkey: u.hotkey.to_string(),
-            detect_games: u.detect_games,
             launch_on_startup: u.startup,
             notifications: u.notifications,
             auto_upload: u.auto_upload,
             delete_after_upload: u.delete_after_upload,
             upload_on_metered: u.upload_metered,
             check_updates: u.check_updates,
+            developer_mode: u.developer_mode,
             light_mode: u.light,
             accent: u.accent.max(0) as u32,
             animations: u.animations,
@@ -1316,11 +1508,13 @@ struct Grid {
     notify: ModelNotify,
     /// Clips picked for a group action (Ctrl/Shift-click, the check mark, arrow keys).
     selected: RefCell<HashSet<PathBuf>>,
+    /// The clip just saved, highlighted for a few seconds.
+    fresh: RefCell<Option<PathBuf>>,
 }
 
 impl Grid {
     fn new(thumbs: Rc<ThumbCache>) -> Self {
-        Self { clips: RefCell::new(Vec::new()), columns: Cell::new(4), thumbs, notify: ModelNotify::default(), selected: RefCell::default() }
+        Self { clips: RefCell::new(Vec::new()), columns: Cell::new(4), thumbs, notify: ModelNotify::default(), selected: RefCell::default(), fresh: RefCell::default() }
     }
     fn refresh(&self) {
         self.notify.reset();
@@ -1350,7 +1544,7 @@ impl Model for Grid {
     fn row_data(&self, row: usize) -> Option<ClipRow> {
         let clips = self.clips.borrow();
         let cols = self.columns.get();
-        let cards: Vec<ClipData> = clips.get(row * cols..((row + 1) * cols).min(clips.len()))?.iter().map(|c| card(c, &self.thumbs, self.selected.borrow().contains(&c.path))).collect();
+        let cards: Vec<ClipData> = clips.get(row * cols..((row + 1) * cols).min(clips.len()))?.iter().map(|c| card(c, &self.thumbs, self.selected.borrow().contains(&c.path), self.fresh.borrow().as_ref() == Some(&c.path))).collect();
         Some(ClipRow { clips: ModelRc::new(VecModel::from(cards)) })
     }
     fn model_tracker(&self) -> &dyn ModelTracker {
@@ -1466,17 +1660,31 @@ fn shell_image(path: &Path, size: (i32, i32), flags: SIIGBF, opaque: bool) -> Op
     }
 }
 
-fn card(c: &ClipInfo, thumbs: &ThumbCache, selected: bool) -> ClipData {
+/// `white` (a white shape on transparency) in the color `c`.
+fn tinted(white: &Image, c: slint::Color) -> Image {
+    let Some(mut px) = white.to_rgba8() else { return white.clone() };
+    let tint = |v: u8, c: u8| (v as u16 * c as u16 / 255) as u8;
+    for p in px.make_mut_slice() {
+        (p.r, p.g, p.b) = (tint(p.r, c.red()), tint(p.g, c.green()), tint(p.b, c.blue()));
+    }
+    Image::from_rgba8(px)
+}
+
+fn card(c: &ClipInfo, thumbs: &ThumbCache, selected: bool, fresh: bool) -> ClipData {
     ClipData {
         path: c.path.to_string_lossy().as_ref().into(),
         title: title(c).into(),
-        subtitle: format!("{} · {}", ago(c.created), size(c.size)).into(),
+        // shortcut: Slint ints are 32-bit, so this holds until 2038; pass an offset then.
+        created: c.created as i32,
+        date: local_date(c.created).into(),
+        size: size(c.size).into(),
         duration: clock(c.duration.round() as u64).into(),
         thumb: thumbs.get(&c.path),
         icon: thumbs.game_icon(&c.game),
         initial: initial(game_label(&c.game)).into(),
         favorite: c.favorite,
         selected,
+        fresh,
     }
 }
 
@@ -1884,20 +2092,56 @@ fn title(c: &ClipInfo) -> String {
     stem
 }
 
-fn unix_now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+/// The drag loop took the mouse release, so Slint never saw it: without this the card stays
+/// pressed and hovered.
+fn release_pointer(window: &MainWindow, owner: HWND) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+        let _ = ScreenToClient(owner, &mut pt);
+    }
+    let win = window.window();
+    let position = slint::LogicalPosition::new(pt.x as f32 / win.scale_factor(), pt.y as f32 / win.scale_factor());
+    win.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+    win.dispatch_event(WindowEvent::PointerMoved { position });
 }
 
-fn ago(created: i64) -> String {
-    let s = (unix_now() - created).max(0);
-    let plural = |n: i64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
-    match s {
-        0..60 => "just now".into(),
-        60..3600 => plural(s / 60, "minute"),
-        3600..86_400 => plural(s / 3600, "hour"),
-        86_400..604_800 => plural(s / 86_400, "day"),
-        _ => local_date(created),
+/// Starts a shell file drag (the drag image and cursor are Explorer's); returns when dropped.
+fn drag_files(owner: HWND, paths: &[PathBuf]) -> windows::core::Result<()> {
+    unsafe {
+        // DoDragDrop needs OLE on this thread; a no-op if winit already did it.
+        let _ = OleInitialize(None);
+        let pidls: Vec<*mut ITEMIDLIST> = paths.iter().map(|p| ILCreateFromPathW(&HSTRING::from(p.as_os_str()))).filter(|p| !p.is_null()).collect();
+        let result = (|| {
+            let list: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| *p as *const _).collect();
+            let items = SHCreateShellItemArrayFromIDLists(&list)?;
+            let data: IDataObject = items.BindToHandler(None, &BHID_DataObject)?;
+            SHDoDragDrop(Some(owner), &data, None, DROPEFFECT_COPY | DROPEFFECT_LINK)?;
+            Ok(())
+        })();
+        for p in pidls {
+            ILFree(Some(p));
+        }
+        result
     }
+}
+
+/// A typed time:"65", "65.5", "1:05", "1:05.5" or "1:02:03", in seconds.
+fn parse_time(text: &str) -> Option<f64> {
+    let mut secs = 0.0;
+    for (i, part) in text.trim().split(':').enumerate() {
+        let v: f64 = part.trim().parse().ok().filter(|v: &f64| v.is_finite() && *v >= 0.0)?;
+        secs = if i == 0 { v } else { secs * 60.0 + v };
+        if i > 2 {
+            return None;
+        }
+    }
+    Some(secs)
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 /// Local time of day, e.g. "11:24 PM".
@@ -2055,6 +2299,17 @@ mod tests {
         assert_eq!(title(&clip(r"C:\c\loose.mp4", "")), "loose");
         assert_eq!((clock(28), clock(725), clock(3723)), ("0:28".into(), "12:05".into(), "1:02:03".into()));
         assert_eq!(size(97_000_000), "92.5 MB");
+    }
+
+    #[test]
+    fn typed_times() {
+        assert_eq!(parse_time("65"), Some(65.0));
+        assert_eq!(parse_time(" 1:05.5 "), Some(65.5));
+        assert_eq!(parse_time("1:02:03"), Some(3723.0));
+        assert_eq!(parse_time("0:12.5"), Some(12.5));
+        for bad in ["", "abc", "1:", "-3", "1:2:3:4", "inf"] {
+            assert_eq!(parse_time(bad), None, "{bad}");
+        }
     }
 
     #[test]

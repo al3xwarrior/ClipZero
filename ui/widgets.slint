@@ -398,7 +398,10 @@ export component Dropdown inherits Rectangle {
 export component SearchBox inherits Rectangle {
     in-out property <string> text <=> input.text;
     in property <string> placeholder;
+    // Changing it focuses the box (Ctrl+F).
+    in property <int> focus-request;
     callback edited(string);
+    changed focus-request => { input.focus(); input.select-all(); }
     height: 38px;
     border-radius: 8px;
     background: Theme.card;
@@ -410,7 +413,12 @@ export component SearchBox inherits Rectangle {
         padding-right: 12px;
         spacing: 10px;
         Icon { d: Icons.search; y: (parent.height - self.height) / 2; width: 16px; height: 16px; color: Theme.muted; }
-        Rectangle {
+        // Esc clears the search.
+        FocusScope {
+            key-pressed(e) => {
+                if (e.text == Key.Escape && input.text != "") { input.text = ""; root.edited(""); return accept; }
+                reject
+            }
             input := TextInput {
                 width: 100%;
                 height: 100%;

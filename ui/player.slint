@@ -218,6 +218,8 @@ export component PlayerPage inherits FocusScope {
     in property <bool> playing;
     in property <float> position;
     in property <float> duration;
+    // Frames per second, for stepping one frame with , and .
+    in property <float> fps: 60;
     in property <[PlayerTrack]> tracks;
     in property <[Detail]> details;
     in property <string> error;
@@ -230,6 +232,8 @@ export component PlayerPage inherits FocusScope {
     callback close();
     callback toggle();
     callback seek(float);
+    // A time typed into the clock (e.g. "1:05.5"); Rust parses it.
+    callback seek-text(string);
     callback track-toggled(int, bool);
     callback mute-toggled(bool);
     // (start, end, replace): replace trims the clip itself, otherwise a copy is saved.
@@ -252,6 +256,7 @@ export component PlayerPage inherits FocusScope {
     changed covered => { if (!self.covered) { self.focus(); } }
     property <bool> valid: hi - lo >= 0.5 && !saving;
     property <bool> trimmed: trim-start >= 0 || trim-end >= 0;
+    property <bool> editing-time;
     // Where the actions menu opens (set when it is opened).
     property <length> menu-x;
     property <length> menu-y;
@@ -277,6 +282,12 @@ export component PlayerPage inherits FocusScope {
         if (e.text == " ") { root.toggle(); return accept; }
         if (e.text == Key.LeftArrow) { root.seek(max(0, position - 5)); return accept; }
         if (e.text == Key.RightArrow) { root.seek(min(span, position + 5)); return accept; }
+        // One frame back or forward (pauses first).
+        if (e.text == "," || e.text == ".") {
+            if (playing) { root.toggle(); }
+            root.seek(clamp(position + (e.text == "," ? -1 : 1) / fps, 0, span));
+            return accept;
+        }
         if (e.text == Key.Escape) {
             if (theater) { theater = false; } else { root.close(); }
             return accept;
@@ -362,7 +373,8 @@ export component PlayerPage inherits FocusScope {
                                 transform-scale: !root.playing && root.error == "" ? 100% : 70%;
                                 animate opacity, transform-scale { duration: Theme.fast; easing: ease-out; }
                                 animate background { duration: Theme.fast; }
-                                Icon { x: 22px; d: Icons.play-solid; width: 22px; height: 22px; color: video-touch.has-hover ? Theme.on-accent : #ffffff; }
+                                // Centered on the box: the triangle's own shape already sits optically right.
+                                Icon { d: Icons.play-solid; width: 28px; height: 28px; color: video-touch.has-hover ? Theme.on-accent : #ffffff; }
                             }
                         }
                         VerticalLayout {
@@ -386,12 +398,51 @@ export component PlayerPage inherits FocusScope {
                                     tooltip: root.playing ? "Pause (Space)" : "Play (Space)";
                                     clicked => { root.focus(); root.toggle(); }
                                 }
-                                Text {
-                                    text: Time.format(root.position) + " / " + Time.format(root.span);
-                                    color: Theme.text;
-                                    font-size: 13px;
-                                    vertical-alignment: center;
+                                // Click the time to type one to jump to.
+                                Rectangle {
                                     horizontal-stretch: 1;
+                                    if !root.editing-time: TouchArea {
+                                        x: 0;
+                                        width: time-text.preferred-width + 8px;
+                                        mouse-cursor: text;
+                                        clicked => { root.editing-time = true; }
+                                        time-text := Text {
+                                            x: 0;
+                                            text: Time.format(root.position) + " / " + Time.format(root.span);
+                                            color: Theme.text;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    if root.editing-time: FocusScope {
+                                        x: 0;
+                                        width: 110px;
+                                        height: 26px;
+                                        key-pressed(e) => {
+                                            if (e.text == Key.Escape) { root.editing-time = false; root.focus(); return accept; }
+                                            reject
+                                        }
+                                        Rectangle {
+                                            background: Theme.field;
+                                            border-radius: 5px;
+                                            border-width: 1px;
+                                            border-color: Theme.accent;
+                                            TextInput {
+                                                x: 7px;
+                                                width: parent.width - 14px;
+                                                color: Theme.text;
+                                                font-size: 13px;
+                                                vertical-alignment: center;
+                                                single-line: true;
+                                                accessible-role: text-input;
+                                                accessible-label: "Go to time";
+                                                // Set once, not bound: a bound text would follow playback and overwrite what is typed.
+                                                init => { self.text = Time.precise(root.position); self.focus(); self.select-all(); }
+                                                accepted => { let t = self.text; root.editing-time = false; root.seek-text(t); root.focus(); }
+                                                changed has-focus => { if (!self.has-focus) { root.editing-time = false; } }
+                                            }
+                                        }
+                                    }
                                 }
                                 IconButton {
                                     y: (parent.height - self.height) / 2;

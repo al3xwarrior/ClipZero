@@ -48,7 +48,7 @@ pub enum Command {
 }
 
 pub enum Event {
-    Opened { duration: f64, tracks: usize, width: u32, height: u32 },
+    Opened { duration: f64, tracks: usize, width: u32, height: u32, fps: f64 },
     /// A new frame is waiting in [`Player::take_frame`].
     Frame,
     Position { secs: f64, playing: bool },
@@ -279,6 +279,8 @@ fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &
         tracks.sort_by_key(|t| order.iter().position(|&s| s == t.stream));
         let (vstream, native) = video.ok_or_else(|| windows::core::Error::new(MF_E_INVALIDMEDIATYPE, "the clip has no video"))?;
 
+        // For frame stepping in the editor; 60 when the file does not say.
+        let fps = native.GetUINT64(&MF_MT_FRAME_RATE).ok().map(|r| (r >> 32) as f64 / (r as u32).max(1) as f64).filter(|f| (1.0..=240.0).contains(f)).unwrap_or(60.0);
         let size = native.GetUINT64(&MF_MT_FRAME_SIZE)?;
         let (w, h) = fit((size >> 32) as u32, size as u32);
         let mt = MFCreateMediaType()?;
@@ -317,7 +319,7 @@ fn play(path: &Path, rx: &mpsc::Receiver<Command>, sink: &dyn Fn(Event), slot: &
             .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
             .map_or(0, |v| v.Anonymous.Anonymous.Anonymous.uhVal) as f64
             / 1e7;
-        sink(Event::Opened { duration, tracks: tracks.len(), width: w, height: h });
+        sink(Event::Opened { duration, tracks: tracks.len(), width: w, height: h, fps });
 
         let read = |stream: u32| -> Result<Option<(i64, IMFSample)>> {
             let (mut flags, mut sample) = (0u32, None);
@@ -570,9 +572,8 @@ pub(crate) fn audio_streams(path: &Path) -> Result<Vec<u32>> {
 }
 
 /// `count` small frames spread evenly over the clip (each the keyframe at or before its time),
-/// for the editor's trim strip.
-pub fn filmstrip(path: &Path, count: usize) -> Result<Vec<Frame>> {
-    const HEIGHT: u32 = 90;
+/// `height` px tall, for the editor's trim strip and the cards' hover preview.
+pub fn filmstrip(path: &Path, count: usize, height: u32) -> Result<Vec<Frame>> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
@@ -587,11 +588,11 @@ pub fn filmstrip(path: &Path, count: usize) -> Result<Vec<Frame>> {
             reader.SetStreamSelection(vs, true)?;
             let size = reader.GetNativeMediaType(vs, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
             let (sw, sh) = ((size >> 32) as u32, (size as u32).max(1));
-            let w = ((sw as u64 * HEIGHT as u64 / sh as u64) as u32 & !1).max(2);
+            let w = ((sw as u64 * height as u64 / sh as u64) as u32 & !1).max(2);
             let mt = MFCreateMediaType()?;
             mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-            mt.SetUINT64(&MF_MT_FRAME_SIZE, (w as u64) << 32 | HEIGHT as u64)?;
+            mt.SetUINT64(&MF_MT_FRAME_SIZE, (w as u64) << 32 | height as u64)?;
             if reader.SetCurrentMediaType(vs, None, &mt).is_err() {
                 mt.DeleteItem(&MF_MT_FRAME_SIZE)?;
                 reader.SetCurrentMediaType(vs, None, &mt)?;
@@ -731,7 +732,7 @@ mod tests {
                 }
             };
             match event {
-                Event::Opened { duration: d, tracks, width, height } => {
+                Event::Opened { duration: d, tracks, width, height, .. } => {
                     println!("opened: {d:.2}s, {tracks} audio tracks, {width}x{height}");
                     (duration, size) = (d, (width, height));
                 }
