@@ -150,7 +150,7 @@ impl Default for Settings {
             system_audio_device: None,
             microphone_device: None,
             hotkey: "F8".into(),
-            screenshot_hotkey: "Ctrl+F8".into(),
+            screenshot_hotkey: "F7".into(),
             clips_dir: videos_dir().join("ClipZero"),
             launch_on_startup: false,
             notifications: true,

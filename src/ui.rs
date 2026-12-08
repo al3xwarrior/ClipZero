@@ -113,8 +113,9 @@ pub struct Ui {
     /// Where a Shift-click selection starts: the last clip clicked with Ctrl or the check mark.
     anchor: Option<PathBuf>,
     delete_timer: Timer,
-    /// Executables of the programs listed by "Add game".
+    /// Executables of the programs listed by "Add game", and a window of each.
     process_paths: Vec<PathBuf>,
+    process_windows: Vec<isize>,
     processes: Rc<VecModel<ProcessRow>>,
     /// Ctrl +/-: the zoom, on top of the monitor's scale.
     zoom: f32,
@@ -151,8 +152,9 @@ impl Drop for Ui {
     }
 }
 
-/// Adds a game by its executable (from "Add game") and says so.
-fn add_custom_game(path: PathBuf) {
+/// Adds a game by its executable (from "Add game") and says so. With `record`, one of its
+/// windows, it is recorded at once instead of the current game (the Home page's recording pill).
+fn add_custom_game(path: PathBuf, record: Option<isize>) {
     let Some(exe) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
     let name = file_description(&path).unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
     with_app(move |a| {
@@ -162,8 +164,13 @@ fn add_custom_game(path: PathBuf) {
             s.custom_games.push(Game { name: name.clone(), exe, title_contains: None });
             s.game_paths.insert(name.clone(), path);
         });
+        let recording = record.is_some_and(|h| a.record_window(HWND(h as _)));
         if let Some(ui) = &a.ui {
-            ui.toast(&format!("{name} added. It is recorded whenever it is in front."));
+            ui.toast(&if recording {
+                format!("Recording {name} now. It was added to your games.")
+            } else {
+                format!("{name} added. It is recorded whenever it is in front.")
+            });
         }
     });
 }
@@ -214,19 +221,21 @@ impl Ui {
                 });
             })
         });
-        window.on_add_game(|| with_ui(|ui| ui.show_process_picker()));
+        window.on_add_game(|| with_ui(|ui| ui.show_process_picker(false)));
+        window.on_switch_game(|| with_ui(|ui| ui.show_process_picker(true)));
         window.on_process_chosen(|i| {
             with_ui(move |ui| {
                 ui.window.set_process_picker(false);
+                let switch = ui.window.get_process_picker_switch().then(|| ui.process_windows.get(i as usize).copied()).flatten();
                 if let Some(path) = ui.process_paths.get(i as usize).cloned() {
-                    add_custom_game(path);
+                    add_custom_game(path, switch);
                 }
             })
         });
         let weak = window.as_weak();
         window.on_browse_exe(move || {
             let owner = weak.upgrade().and_then(|w| hwnd(&w)).map_or(0, |h| h.0 as isize);
-            pick_path(owner, false, add_custom_game);
+            pick_path(owner, false, |path| add_custom_game(path, None));
         });
         window.on_toast_action_clicked(|| with_ui(|ui| ui.undo_delete()));
         window.on_zoom(|step| {
@@ -530,6 +539,7 @@ impl Ui {
             anchor: None,
             delete_timer: Timer::default(),
             process_paths: Vec::new(),
+            process_windows: Vec::new(),
             processes: Rc::new(VecModel::default()),
             zoom: settings.zoom,
             mic_test_stop: None,
@@ -838,20 +848,21 @@ impl Ui {
         self.set_selection([view[next].clone()].into());
     }
 
-    /// Lists running programs for "Add game".
-    fn show_process_picker(&mut self) {
+    /// Lists running programs for "Add game", or (`switch`) to record one instead of the current game.
+    fn show_process_picker(&mut self, switch: bool) {
         let list = games::running_windows();
         let rows: Vec<ProcessRow> = list
             .iter()
-            .map(|(title, exe)| {
+            .map(|(title, exe, _)| {
                 let name = file_description(exe).unwrap_or_else(|| exe.file_stem().unwrap_or_default().to_string_lossy().into_owned());
                 let file = exe.file_name().unwrap_or_default().to_string_lossy();
                 let detail = if *title == name { file.into_owned() } else { format!("{title} · {file}") };
                 ProcessRow { icon: self.thumbs.get(exe), initial: initial(&name).into(), name: name.into(), detail: detail.into() }
             })
             .collect();
-        self.process_paths = list.into_iter().map(|(_, exe)| exe).collect();
+        (self.process_paths, self.process_windows) = list.into_iter().map(|(_, exe, hwnd)| (exe, hwnd)).unzip();
         self.processes.set_vec(rows);
+        self.window.set_process_picker_switch(switch);
         self.window.set_process_picker(true);
     }
 

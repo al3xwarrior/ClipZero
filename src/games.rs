@@ -277,9 +277,9 @@ fn in_windows_game_list(path: &Path) -> bool {
     }
 }
 
-/// Programs with a visible main window, as (window title, executable), one per executable,
-/// for "Add game". Leaves out ClipZero and Windows itself.
-pub fn running_windows() -> Vec<(String, std::path::PathBuf)> {
+/// Programs with a visible main window, as (window title, executable, window), one per executable,
+/// for "Add game" and switching the recorded program. Leaves out ClipZero and Windows itself.
+pub fn running_windows() -> Vec<(String, std::path::PathBuf, isize)> {
     use windows::Win32::{
         Foundation::{LPARAM, RECT},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
@@ -292,7 +292,7 @@ pub fn running_windows() -> Vec<(String, std::path::PathBuf)> {
     }
     let mut hwnds: Vec<HWND> = Vec::new();
     let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut hwnds as *mut _ as isize)) };
-    let mut out: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut out: Vec<(String, std::path::PathBuf, isize)> = Vec::new();
     for hwnd in hwnds {
         unsafe {
             let mut cloaked = 0u32;
@@ -319,12 +319,12 @@ pub fn running_windows() -> Vec<(String, std::path::PathBuf)> {
         let name = exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
         let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()).to_lowercase() + "\\";
         let windows_dir = exe.to_string_lossy().to_lowercase().starts_with(&system_root);
-        if windows_dir || ["explorer.exe", "applicationframehost.exe", "textinputhost.exe"].contains(&name.as_str()) || out.iter().any(|(_, e)| *e == exe) {
+        if windows_dir || ["explorer.exe", "applicationframehost.exe", "textinputhost.exe"].contains(&name.as_str()) || out.iter().any(|(_, e, _)| *e == exe) {
             continue;
         }
-        out.push((title, exe));
+        out.push((title, exe, hwnd.0 as isize));
     }
-    out.sort_by_key(|(t, _)| t.to_lowercase());
+    out.sort_by_key(|(t, _, _)| t.to_lowercase());
     out
 }
 

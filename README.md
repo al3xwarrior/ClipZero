@@ -119,7 +119,7 @@ ClipZero is not running:
 | `system_audio_device` / `microphone_device` | `null` | Audio endpoint id; `null` follows the Windows default |
 | `game_audio_only` | `false` | Game track records only the game's process tree (Windows 10 2004+; else everything) |
 | `hotkey` | `"F8"` | e.g. `"Alt+F10"`, `"Ctrl+Shift+S"` |
-| `screenshot_hotkey` | `"Ctrl+F8"` | Saves a PNG of the recorded game next to its clips |
+| `screenshot_hotkey` | `"F7"` | Saves a PNG of the recorded game next to its clips |
 | `clips_dir` | `Videos\ClipZero` | Where clips are saved |
 | `launch_on_startup` | `false` | Start with Windows (also in the tray menu) |
 | `notifications` | `true` | Errors are always shown |

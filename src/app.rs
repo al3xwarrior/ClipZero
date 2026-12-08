@@ -807,6 +807,17 @@ impl App {
         self.start_recording(game, pid, hwnd);
     }
 
+    /// Records `hwnd` instead of the current game (picked from the Home page's recording pill).
+    /// False if its window can't be recorded yet (minimized, say): then it starts when it is in front.
+    pub(crate) fn record_window(&mut self, hwnd: HWND) -> bool {
+        if self.rec.as_ref().is_some_and(|r| r.hwnd == hwnd.0 as isize) {
+            return true;
+        }
+        self.stop_recording("switched by the user");
+        self.match_foreground(hwnd);
+        self.rec.is_some()
+    }
+
     fn start_recording(&mut self, game: Game, pid: u32, hwnd: HWND) {
         let s = &self.settings;
         let target = match s.capture {
@@ -1207,6 +1218,17 @@ impl App {
         }
         self.update_tooltip();
         self.ui.as_ref().unwrap().show(page);
+        self.set_taskbar_icon();
+        // At startup winit creates the window only once the event loop runs (as in `Ui::show`).
+        slint::Timer::single_shot(Duration::from_millis(150), || with_app(|a| a.set_taskbar_icon()));
+    }
+
+    /// The taskbar shows the window's big icon, which winit leaves unset (Slint's icon becomes
+    /// only the small, title-bar one), so Windows falls back to the exe's yellow icon.
+    fn set_taskbar_icon(&self) {
+        if let Some(h) = self.ui.as_ref().and_then(|ui| crate::ui::hwnd(&ui.window)) {
+            unsafe { SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(self.large_icon.0 as isize))) };
+        }
     }
 
     fn on_window_closed(&mut self) {
@@ -1240,6 +1262,7 @@ impl App {
             }
         };
         let old = [std::mem::replace(&mut self.small_icon, small), std::mem::replace(&mut self.large_icon, large)];
+        self.set_taskbar_icon(); // before the old icon it uses is destroyed
         let mut nid = self.icon_data();
         nid.uFlags = NIF_ICON;
         nid.hIcon = small;

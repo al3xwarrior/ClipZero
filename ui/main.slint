@@ -1,4 +1,4 @@
-import { Theme, Icons, Icon, Card, CardTitle, Button, IconButton, Switch, Dropdown, SearchBox, SettingRow, GameIcon, PageTransition, TipLayer, Tip } from "widgets.slint";
+import { Theme, Icons, Icon, Card, CardTitle, Button, IconButton, Switch, Dropdown, SearchBox, SettingRow, GameIcon, PageTransition, TipLayer, Tip, TipTimer } from "widgets.slint";
 import { ClipData, ClipRow, ClipActions, ClipGrid, Clock } from "clips.slint";
 import { PlayerPage, PlayerTrack, Detail } from "player.slint";
 import { StoragePage, ProviderDialog, GameUsage, ProviderRow, UploadRow, ProviderForm } from "storage.slint";
@@ -240,14 +240,27 @@ component RecordingControls inherits HorizontalLayout {
     in property <string> hotkey;
     callback quick-clip();
     callback pause-toggled();
+    // Clicking the pill while recording: pick another program to record instead.
+    callback switch-game();
     spacing: 12px;
     alignment: end;
-    Rectangle {
+    box := Rectangle {
+        property <string> tip: recording ? "Recording the wrong program? Pick another one" : "";
         height: 40px;
         width: pill.preferred-width + 24px;
         y: (parent.height - self.height) / 2;
         border-radius: 8px;
-        background: recording ? (Theme.light ? #fde8e8 : #3a1515) : Theme.card;
+        background: recording ? (touch.has-hover ? (Theme.light ? #fbd5d5 : #4a1c1c) : (Theme.light ? #fde8e8 : #3a1515)) : Theme.card;
+        accessible-role: button;
+        accessible-enabled: recording;
+        accessible-label: recording ? "Recording " + game + ". Record another program" : paused ? "Paused" : "Not recording";
+        accessible-action-default => { if (recording) { root.switch-game(); } }
+        touch := TouchArea {
+            enabled: root.recording;
+            mouse-cursor: root.recording ? pointer : default;
+            clicked => { Tip.hide(box.tip); root.switch-game(); }
+        }
+        TipTimer { tip: box.tip; hovered: touch.has-hover; at: box.absolute-position; w: box.width; h: box.height; }
         border-width: 1px;
         border-color: recording ? (Theme.light ? #f5b5b5 : #5a2020) : Theme.border;
         animate background, border-color { duration: Theme.slow; }
@@ -275,6 +288,7 @@ component RecordingControls inherits HorizontalLayout {
                 Text { text: recording ? "Recording · " + game : paused ? "Paused" : "Not recording"; color: recording ? (Theme.light ? #c62828 : #ff8080) : paused ? Theme.accent-text : Theme.muted; font-size: 12px; font-weight: 600; }
                 if recording: Text { text: time; color: Theme.muted; font-size: 11px; }
             }
+            if recording: Icon { d: Icons.chevron; y: (parent.height - self.height) / 2; width: 10px; height: 10px; color: Theme.muted; }
         }
     }
     Button {
@@ -376,6 +390,7 @@ export component MainWindow inherits Window {
     // "Add game": running programs to pick from.
     in property <[ProcessRow]> processes;
     in-out property <bool> process-picker;
+    in property <bool> process-picker-switch;
     // Settings › Audio › Test microphone.
     in-out property <bool> mic-testing;
     in property <float> mic-level;
@@ -419,6 +434,8 @@ export component MainWindow inherits Window {
     callback game-toggled(int, bool);
     callback game-removed(int);
     callback add-game();
+    // The recording pill on Home: pick another program to record instead (the process picker, switch mode).
+    callback switch-game();
     callback process-chosen(int);
     callback browse-exe();
     callback toast-action-clicked();
@@ -589,6 +606,7 @@ export component MainWindow inherits Window {
                             paused: root.status-kind == 2;
                             quick-clip => { root.quick-clip(); }
                             pause-toggled => { root.pause-toggled(); }
+                            switch-game => { root.switch-game(); }
                         }
                     }
                     if root.update-version != "": Card {
@@ -1241,10 +1259,10 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             spacing: 10px;
                             Icon { y: (parent.height - self.height) / 2; d: Icons.gamepad; width: 18px; height: 18px; color: Theme.accent-text; }
-                            Text { text: "Add a game"; color: Theme.text; font-size: 17px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                            Text { text: root.process-picker-switch ? "Record another program" : "Add a game"; color: Theme.text; font-size: 17px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
                             IconButton { icon: Icons.close; label: "Close"; clicked => { root.process-picker = false; } }
                         }
-                        Text { text: "Start the game, then pick it here. ClipZero records it whenever it is in front."; color: Theme.muted; font-size: 12.5px; wrap: word-wrap; }
+                        Text { text: root.process-picker-switch ? "Pick the program to record instead. It is added to your games, so it is recorded whenever it is in front." : "Start the game, then pick it here. ClipZero records it whenever it is in front."; color: Theme.muted; font-size: 12.5px; wrap: word-wrap; }
                         Rectangle {
                             vertical-stretch: 1;
                             border-radius: 8px;
@@ -1258,7 +1276,7 @@ export component MainWindow inherits Window {
                                     background: row.has-hover ? Theme.hover : transparent;
                                     animate background { duration: Theme.fast; }
                                     accessible-role: button;
-                                    accessible-label: "Add " + p.name;
+                                    accessible-label: (root.process-picker-switch ? "Record " : "Add ") + p.name;
                                     accessible-action-default => { root.process-chosen(i); }
                                     row := TouchArea { mouse-cursor: pointer; clicked => { root.process-chosen(i); } }
                                     HorizontalLayout {
@@ -1278,7 +1296,7 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             alignment: end;
-                            Button { text: "Browse for .exe…"; icon: Icons.folder; tooltip: "The game isn't running? Choose its program file instead"; clicked => { root.process-picker = false; root.browse-exe(); } }
+                            if !root.process-picker-switch: Button { text: "Browse for .exe…"; icon: Icons.folder; tooltip: "The game isn't running? Choose its program file instead"; clicked => { root.process-picker = false; root.browse-exe(); } }
                             Button { text: "Cancel"; clicked => { root.process-picker = false; } }
                         }
                     }
