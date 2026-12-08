@@ -12,7 +12,7 @@ use windows::{
     Win32::{
         Foundation::FILETIME,
         Security::{
-            Credentials::{CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW},
+            Credentials::{CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW},
             Cryptography::{BCRYPT_HMAC_SHA256_ALG_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, BCryptHash},
         },
     },
@@ -75,7 +75,8 @@ pub fn decode(s: &str) -> String {
     while i < b.len() {
         match b[i] {
             b'%' if i + 2 < b.len() => {
-                match u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                // Bytes, not &s[..]: a multi-byte character after '%' must not split a char (panic).
+                match std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()).ok_or(()) {
                     Ok(v) => out.push(v),
                     Err(_) => out.extend_from_slice(&b[i..i + 3]),
                 }
@@ -155,6 +156,27 @@ pub mod secret {
     pub fn delete(id: &str) {
         let _ = unsafe { CredDeleteW(&target(id), CRED_TYPE_GENERIC, None) };
     }
+
+    /// Deletes every ClipZero secret (the uninstaller runs `clipzero.exe --forget`). Returns how many.
+    pub fn forget_all() -> usize {
+        forget("")
+    }
+
+    /// Deletes the secrets whose id starts with `prefix`.
+    pub(super) fn forget(prefix: &str) -> usize {
+        let mut names = Vec::new();
+        unsafe {
+            let (mut count, mut list) = (0u32, std::ptr::null_mut());
+            if CredEnumerateW(&target(&format!("{prefix}*")), None, &mut count, &mut list).is_err() {
+                return 0;
+            }
+            for i in 0..count as usize {
+                names.push((**list.add(i)).TargetName.to_string().unwrap_or_default());
+            }
+            CredFree(list as _);
+        }
+        names.iter().filter(|n| unsafe { CredDeleteW(&HSTRING::from(n.as_str()), CRED_TYPE_GENERIC, None) }.is_ok()).count()
+    }
 }
 
 /// True when Windows reports the internet connection as metered (or capped).
@@ -182,6 +204,7 @@ mod tests {
         assert_eq!(base64url(b"ab"), "YWI");
         assert_eq!(encode("Clip 1/ä+&.mp4", true), "Clip%201/%C3%A4%2B%26.mp4");
         assert_eq!(decode("a%20b+c%2Fd"), "a b c/d");
+        assert_eq!(decode("%aé%é"), "%aé%é", "malformed escapes stay as they are");
         assert_eq!(amz_date(1_369_353_600), "20130524T000000Z");
         assert_eq!(amz_date(951_782_400 + 86_399), "20000229T235959Z");
         assert_ne!(random_bytes::<16>(), random_bytes::<16>());
@@ -319,5 +342,11 @@ mod tests {
         assert_eq!(secret::get(&id).as_deref(), Some("s3cr3t/äö"));
         secret::delete(&id);
         assert_eq!(secret::get(&id), None);
+        // Only this test's own secrets, never a real provider's.
+        for n in ["a", "b/client"] {
+            secret::set(&format!("{id}-{n}"), "x").unwrap();
+        }
+        assert_eq!(secret::forget(&format!("{id}-")), 2);
+        assert_eq!(secret::get(&format!("{id}-a")), None);
     }
 }

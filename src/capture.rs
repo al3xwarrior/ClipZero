@@ -120,6 +120,36 @@ pub(crate) fn create_texture(device: &ID3D11Device, width: u32, height: u32) -> 
     Ok(tex.unwrap())
 }
 
+/// The latest frame as (width, height, tightly packed BGRA rows), for a screenshot.
+pub fn read_back(gpu: &Gpu, latest: &Mutex<Latest>) -> Result<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let (staging, w, h) = {
+            // Only D3D calls under the lock (see session.rs); the copy is queued like the encoder's.
+            let l = latest.lock().unwrap();
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            l.texture.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            desc.MiscFlags = 0;
+            let mut tex = None;
+            gpu.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+            let tex = tex.unwrap();
+            gpu.context.CopyResource(&tex, &l.texture);
+            (tex, l.width, l.height)
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        gpu.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let row = w as usize * 4;
+        let mut out = Vec::with_capacity(row * h as usize);
+        for y in 0..h as usize {
+            out.extend_from_slice(std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), row));
+        }
+        gpu.context.Unmap(&staging, 0);
+        Ok((w, h, out))
+    }
+}
+
 impl Capture {
     pub fn start(gpu: &Gpu, target: Target, fps: u32) -> Result<Self> {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
@@ -181,6 +211,30 @@ impl Capture {
         }))?;
         session.StartCapture()?;
         Ok(Self { latest, frames_captured, closed, session, pool, _item: item })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reads back a texture whose width is not a multiple of the GPU's row alignment.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn read_back_packs_rows() {
+        let gpu = Gpu::new().unwrap();
+        let (w, h) = (1366, 77);
+        let texture = create_texture(&gpu.device, w, h).unwrap();
+        let rtv = unsafe {
+            let mut v = None;
+            gpu.device.CreateRenderTargetView(&texture, None, Some(&mut v)).unwrap();
+            v.unwrap()
+        };
+        unsafe { gpu.context.ClearRenderTargetView(&rtv, &[1.0, 0.5, 0.0, 1.0]) }; // RGBA orange
+        let latest = Mutex::new(Latest { texture, width: w, height: h, generation: 0 });
+        let (rw, rh, data) = read_back(&gpu, &latest).unwrap();
+        assert_eq!((rw, rh, data.len()), (w, h, (w * h * 4) as usize));
+        assert!(data.chunks_exact(4).all(|p| p[0] == 0 && (127..=128).contains(&p[1]) && p[2] == 255), "BGRA orange everywhere");
     }
 }
 

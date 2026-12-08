@@ -2,14 +2,14 @@
 //!
 //! The cut starts at the last keyframe at or before the requested start (ClipZero
 //! records a keyframe every second), so nothing is re-encoded and quality is
-//! unchanged. Works on clips in ClipZero's own format: H.264 without B-frames
-//! plus 48 kHz stereo AAC tracks.
+//! unchanged. Works on clips in ClipZero's own format: H.264, HEVC or AV1 without
+//! B-frames plus 48 kHz stereo AAC tracks. The video sample entry is copied as is.
 
 use std::{fs::File, io::BufReader, path::Path};
 
 use mp4::{ChannelConfig, Mp4Reader, SampleFreqIndex, TrackType};
 
-use crate::mux::{Clip, Packet, write_mp4};
+use crate::mux::{Clip, Codec, Packet, entry_codec, video_entry, write_mp4};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -37,17 +37,11 @@ pub fn trim(src: &Path, dst: &Path, start: f64, end: f64, keep: &[bool]) -> Resu
     ids.sort_unstable();
 
     let video_id = *ids.iter().find(|id| mp4.tracks()[id].track_type().ok() == Some(TrackType::Video)).ok_or("the clip has no video track")?;
-    let (width, height, fps, timescale, count, sps, pps) = {
+    let entry = video_entry(src).ok_or("only H.264, HEVC and AV1 clips can be trimmed")?;
+    let codec = entry_codec(&entry).ok_or("only H.264, HEVC and AV1 clips can be trimmed")?;
+    let (width, height, fps, timescale, count) = {
         let t = &mp4.tracks()[&video_id];
-        (
-            t.width() as u32,
-            t.height() as u32,
-            t.frame_rate().round().max(1.0) as u32,
-            t.timescale() as i64,
-            t.sample_count(),
-            t.sequence_parameter_set().map_err(|_| "only H.264 clips can be trimmed")?.to_vec(),
-            t.picture_parameter_set().map_err(|_| "only H.264 clips can be trimmed")?.to_vec(),
-        )
+        (t.width() as u32, t.height() as u32, t.frame_rate().round().max(1.0) as u32, t.timescale() as i64, t.sample_count())
     };
     let to_100ns = |t: u64, scale: i64| (t as i128 * 10_000_000 / scale as i128) as i64;
     let (start_100ns, end_100ns) = ((start.max(0.0) * 1e7) as i64, (end * 1e7) as i64);
@@ -65,7 +59,9 @@ pub fn trim(src: &Path, dst: &Path, start: f64, end: f64, keep: &[bool]) -> Resu
         if s.is_sync && pts <= start_100ns {
             video.clear(); // restart at the latest keyframe before the cut
         }
-        video.push(Packet { pts, keyframe: s.is_sync, data: avcc_to_annexb(&s.bytes).into() });
+        // AV1 samples are OBUs already; the muxer wants NAL units with start codes.
+        let data = if codec == Codec::Av1 { s.bytes.to_vec() } else { avcc_to_annexb(&s.bytes) };
+        video.push(Packet { pts, keyframe: s.is_sync, data: data.into() });
     }
     if end <= start || !video.first().is_some_and(|p| p.keyframe) || video.last().is_some_and(|p| p.pts < start_100ns) {
         return Err("the selected range contains no video".into());
@@ -97,11 +93,7 @@ pub fn trim(src: &Path, dst: &Path, start: f64, end: f64, keep: &[bool]) -> Resu
         audio.push(track);
     }
 
-    let mut header = vec![0, 0, 0, 1];
-    header.extend_from_slice(&sps);
-    header.extend_from_slice(&[0, 0, 0, 1]);
-    header.extend_from_slice(&pps);
-    let clip = Clip { width, height, fps, sequence_header: Some(header), video, audio };
+    let clip = Clip { codec, entry: Some(entry), width, height, fps, sequence_header: None, video, audio };
     // Written under a temporary name, so a failed trim never leaves a broken .mp4.
     let part = dst.with_extension("mp4.part");
     let secs = write_mp4(&part, &clip).inspect_err(|_| {
@@ -135,7 +127,7 @@ mod tests {
         // 4 s at 30 fps, keyframe every second; two AAC tracks.
         let video = (0..120).map(|i| Packet { pts: i * 10_000_000 / 30, keyframe: i % 30 == 0, data: if i % 30 == 0 { key.clone().into() } else { vec![0, 0, 0, 1, 0x41, 9].into() } }).collect();
         let track: Vec<Packet> = (0..188).map(|i| Packet { pts: i * 213_333, keyframe: true, data: vec![0x21, 0x10, 0x04].into() }).collect();
-        write_mp4(&src, &Clip { width: 64, height: 64, fps: 30, sequence_header: None, video, audio: vec![track.clone(), track] }).unwrap();
+        write_mp4(&src, &Clip { codec: Codec::H264, entry: None, width: 64, height: 64, fps: 30, sequence_header: None, video, audio: vec![track.clone(), track] }).unwrap();
 
         let dst = trimmed_name(&src);
         assert_eq!(dst.file_name().unwrap(), "clip (trimmed).mp4");

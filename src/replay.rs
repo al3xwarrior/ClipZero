@@ -18,6 +18,7 @@ pub struct Replay {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub codec: crate::mux::Codec,
     pub sequence_header: Option<Vec<u8>>,
 }
 
@@ -32,6 +33,7 @@ impl Replay {
             width: 0,
             height: 0,
             fps: 0,
+            codec: Default::default(),
             sequence_header: None,
         }
     }
@@ -103,6 +105,8 @@ impl Replay {
             return None;
         }
         Some(Clip {
+            codec: self.codec,
+            entry: None,
             width: self.width,
             height: self.height,
             fps: self.fps,

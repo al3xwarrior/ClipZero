@@ -165,17 +165,41 @@ pub fn cleanup(db: &Path, dir: &Path, max_bytes: u64, max_age: i64) -> Result<Ve
     if max_bytes == 0 && max_age == 0 {
         return Ok(Vec::new());
     }
+    // Network and removable drives often have no Recycle Bin: there "recycling" deletes for good.
+    if !on_fixed_drive(dir) {
+        return Err(format!("{} is not on a local fixed drive, where removed clips could not be restored; cleanup is off there", dir.display()).into());
+    }
     // Without the favorites list nothing is removed: a starred clip must never go.
     let favorites = Index::open(db)?.favorites()?;
     let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    // Only clips ClipZero saved: the folder may hold the user's own videos too.
+    let clips = find_clips(dir).into_iter().filter(|c| saved_by_clipzero(&c.path)).collect();
     let mut removed = Vec::new();
-    for p in cleanup_plan(find_clips(dir), &favorites, max_bytes, max_age, now) {
+    for p in cleanup_plan(clips, &favorites, max_bytes, max_age, now) {
         match recycle(&p) {
             Ok(()) => removed.push(p),
             Err(e) => crate::log::log(format!("cleanup: {}: {e}", p.display())),
         }
     }
     Ok(removed)
+}
+
+/// True for names ClipZero gives clips ("<Game> 2026-12-03 12-00-00.mp4", also trimmed copies of
+/// them). A clip the user renamed counts as theirs and is never cleaned up.
+fn saved_by_clipzero(path: &Path) -> bool {
+    const MASK: &[u8] = b"0000-00-00 00-00-00";
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    stem.as_bytes().windows(MASK.len()).any(|w| w.iter().zip(MASK).all(|(c, m)| if *m == b'0' { c.is_ascii_digit() } else { c == m }))
+}
+
+/// True when `dir` is on a local fixed drive (which has a Recycle Bin).
+fn on_fixed_drive(dir: &Path) -> bool {
+    use windows::{Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW}, core::HSTRING};
+    let mut root = [0u16; 261];
+    unsafe {
+        GetVolumePathNameW(&HSTRING::from(dir.as_os_str()), &mut root).is_ok()
+            && GetDriveTypeW(PCWSTR(root.as_ptr())) == 3 // DRIVE_FIXED
+    }
 }
 
 struct FoundFile {
@@ -414,7 +438,7 @@ mod tests {
         header.extend_from_slice(&sps);
         header.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xcb, 0x83, 0xcb, 0x20]);
         let video = (0..60).map(|i| Packet { pts: i * 10_000_000 / 30, keyframe: i % 30 == 0, data: vec![0, 0, 0, 1, 0x65, 0x88].into() }).collect();
-        let clip = Clip { width: 64, height: 64, fps: 30, sequence_header: Some(header), video, audio: vec![] };
+        let clip = Clip { codec: Default::default(), entry: None, width: 64, height: 64, fps: 30, sequence_header: Some(header), video, audio: vec![] };
         write_mp4(path, &clip).unwrap();
     }
 
@@ -483,5 +507,15 @@ mod tests {
         assert_eq!(names(cleanup_plan(clips(), &stars, 700 << 20, 0, now)), ["c", "b"]);
         // A limit below the newest clip removes everything but it and the starred one.
         assert_eq!(names(cleanup_plan(clips(), &stars, 1, 0, now)), ["c", "b", "a"]);
+    }
+
+    #[test]
+    fn cleanup_only_touches_clipzero_clips_on_fixed_drives() {
+        assert!(saved_by_clipzero(Path::new(r"C:\v\Game\Game 2026-12-03 12-00-00.mp4")));
+        assert!(saved_by_clipzero(Path::new(r"C:\v\Game\Game 2026-12-03 12-00-00 (2) (trimmed).mp4")));
+        assert!(!saved_by_clipzero(Path::new(r"C:\v\Game\my best play.mp4")));
+        assert!(!saved_by_clipzero(Path::new(r"C:\v\holiday 2026-12-03.mp4")));
+        assert!(on_fixed_drive(&std::env::temp_dir()));
+        assert!(!on_fixed_drive(Path::new(r"\\no-such-server\share\clips")));
     }
 }

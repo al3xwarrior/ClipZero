@@ -6,7 +6,8 @@ fn main() {
     let version = env!("CARGO_PKG_VERSION");
     let mut parts = version.split(['.', '-']).map(|p| p.parse::<u16>().unwrap_or(0));
     let (a, b, c) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0));
-    let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join("clipzero.ico");
+    // Read when the script runs, not when it was compiled: a moved checkout keeps working.
+    let icon = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets").join("clipzero.ico");
     let rc = format!(
         r#"1 ICON "{icon}"
 1 VERSIONINFO

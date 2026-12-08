@@ -104,13 +104,21 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
 begin
-  if CurUninstallStep = usPostUninstall then
+  { Before the files go: clipzero.exe is still there to remove its secrets. }
+  if CurUninstallStep = usUninstall then
   begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ClipZero');
     if not UninstallSilent and
-       (MsgBox('Also delete ClipZero''s settings, upload queue and log (%APPDATA%\ClipZero)?' + #13#10#13#10 +
+       (MsgBox('Also delete ClipZero''s settings, cloud sign-ins, upload queue, compressed copies and log?' + #13#10#13#10 +
                'Your clips are not deleted either way.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
+    begin
+      { S3 keys and Google sign-ins live in Windows Credential Manager. }
+      Exec(ExpandConstant('{app}\clipzero.exe'), '--forget', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
       DelTree(ExpandConstant('{userappdata}\ClipZero'), True, True, True);
+      DelTree(ExpandConstant('{localappdata}\ClipZero'), True, True, True);
+    end;
   end;
 end;

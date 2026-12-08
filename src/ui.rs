@@ -25,6 +25,7 @@ use crate::{
         secret,
         uploads::{self, Job, State, provider_name},
     },
+    mux::Codec,
     player::{self, Player},
     share,
     settings::{Provider, ProviderKind},
@@ -1327,12 +1328,16 @@ impl Ui {
             )
         };
         self.choices = Choices {
-            resolution: Choice::new(vec![None, Some(2160), Some(1440), Some(1080), Some(900), Some(720)], &s.height, res_label),
-            fps: Choice::new(vec![30, 60, 120, 144], &s.fps, fps_labels),
-            length: Choice::new(vec![15, 30, 45, 60, 90, 120, 180, 300], &s.replay_seconds, length_label),
-            bitrate: Choice::new(vec![6, 10, 15, 20, 30, 40, 50, 80], &s.bitrate_mbps, |v| format!("{v} Mbps")),
+            resolution: Choice::with_custom(vec![None, Some(2160), Some(1440), Some(1080), Some(900), Some(720)], res_label),
+            fps: Choice::with_custom(vec![30, 60, 120, 144], fps_labels),
+            length: Choice::with_custom(vec![15, 30, 45, 60, 90, 120, 180, 300], length_label),
+            bitrate: Choice::with_custom(vec![6, 10, 15, 20, 30, 40, 50, 80], |v| format!("{v} Mbps")),
             encoder: Choice::new(std::iter::once("auto".to_string()).chain(encoders).collect(), &s.encoder, |v| {
                 if v == "auto" { "Automatic (recommended)".into() } else { v.clone() }
+            }),
+            codec: Choice::new(encoder::available_codecs(), &s.codec, |c| match c {
+                Codec::H264 => "H.264 (plays everywhere)".into(),
+                c => c.label().into(),
             }),
             capture: Choice::new(vec![CaptureMode::Window, CaptureMode::Monitor], &s.capture, |v| {
                 match v {
@@ -1352,6 +1357,7 @@ impl Ui {
         w.set_length_options(c.length.model());
         w.set_bitrate_options(c.bitrate.model());
         w.set_encoder_options(c.encoder.model());
+        w.set_codec_options(c.codec.model());
         w.set_capture_options(c.capture.model());
         w.set_output_devices(c.system_device.model());
         w.set_input_devices(c.microphone_device.model());
@@ -1363,13 +1369,21 @@ impl Ui {
             fps: c.fps.index(&s.fps),
             length: c.length.index(&s.replay_seconds),
             bitrate: c.bitrate.index(&s.bitrate_mbps),
+            // What a "Custom" entry starts from: the current value.
+            resolution_custom: s.height.map_or(String::new(), |h| h.to_string()).into(),
+            fps_custom: s.fps.to_string().into(),
+            length_custom: s.replay_seconds.to_string().into(),
+            bitrate_custom: s.bitrate_mbps.to_string().into(),
             encoder: c.encoder.index(&s.encoder),
+            codec: c.codec.index(&s.codec),
             capture: c.capture.index(&s.capture),
             system_audio: s.system_audio,
+            game_audio_only: s.game_audio_only,
             system_device: c.system_device.index(&s.system_audio_device),
             microphone: s.microphone,
             microphone_device: c.microphone_device.index(&s.microphone_device),
             hotkey: s.hotkey.clone().into(),
+            screenshot_hotkey: s.screenshot_hotkey.clone().into(),
 
             startup: s.launch_on_startup,
             notifications: s.notifications,
@@ -1403,8 +1417,8 @@ impl Ui {
         w.global::<Palette>().set_color_scheme(if s.light_mode { slint::language::ColorScheme::Light } else { slint::language::ColorScheme::Dark });
         self.light = s.light_mode;
         self.title_bar();
-        let mb = s.bitrate_mbps as f64 * (s.replay_seconds + 1) as f64 / 8.0;
-        w.set_buffer_hint(format!("Kept in memory while a game runs: about {mb:.0} MB.").into());
+        let mb = s.codec.bitrate(s.bitrate_mbps) as f64 * (s.replay_seconds + 1) as f64 / 8.0;
+        w.set_buffer_hint(format!("Kept in memory while a game runs: about {mb:.0} MB (at most 4 GB: longer custom lengths are shortened).").into());
         self.quality = format!("{} / {} FPS", s.height.map_or("Native".into(), |h| format!("{h}p")), s.fps);
 
         // Games page: custom games first, then the built-in list.
@@ -1439,17 +1453,21 @@ impl Ui {
         let u = self.window.get_settings();
         let c = &self.choices;
         Settings {
-            height: c.resolution.value(u.resolution).unwrap_or(base.height),
-            fps: c.fps.value(u.fps).unwrap_or(base.fps),
-            replay_seconds: c.length.value(u.length).unwrap_or(base.replay_seconds),
-            bitrate_mbps: c.bitrate.value(u.bitrate).unwrap_or(base.bitrate_mbps),
+            // "Custom" has no preset value: the typed number (an unreadable one keeps the setting).
+            height: c.resolution.value(u.resolution).or_else(|| custom(&u.resolution_custom).map(Some)).unwrap_or(base.height),
+            fps: c.fps.value(u.fps).or_else(|| custom(&u.fps_custom)).unwrap_or(base.fps),
+            replay_seconds: c.length.value(u.length).or_else(|| custom(&u.length_custom)).unwrap_or(base.replay_seconds),
+            bitrate_mbps: c.bitrate.value(u.bitrate).or_else(|| custom(&u.bitrate_custom)).unwrap_or(base.bitrate_mbps),
             encoder: c.encoder.value(u.encoder).unwrap_or_else(|| base.encoder.clone()),
+            codec: c.codec.value(u.codec).unwrap_or(base.codec),
             capture: c.capture.value(u.capture).unwrap_or(base.capture),
             system_audio: u.system_audio,
+            game_audio_only: u.game_audio_only,
             system_audio_device: c.system_device.value(u.system_device).unwrap_or_else(|| base.system_audio_device.clone()),
             microphone: u.microphone,
             microphone_device: c.microphone_device.value(u.microphone_device).unwrap_or_else(|| base.microphone_device.clone()),
             hotkey: u.hotkey.to_string(),
+            screenshot_hotkey: u.screenshot_hotkey.to_string(),
             launch_on_startup: u.startup,
             notifications: u.notifications,
             auto_upload: u.auto_upload,
@@ -1473,6 +1491,11 @@ impl Ui {
     }
 }
 
+/// A number typed in a "Custom" box, e.g. " 75 ".
+fn custom(text: &str) -> Option<u32> {
+    text.trim().parse().ok()
+}
+
 /// A dropdown's values and labels. The current value is added if it is not one of the presets
 /// (e.g. 75 FPS set in settings.json), so loading never changes a setting.
 #[derive(Default)]
@@ -1489,8 +1512,15 @@ impl<T: PartialEq + Clone> Choice<T> {
         let labels = values.iter().map(|v| label(v).into()).collect();
         Self { values, labels }
     }
+    /// Presets plus a last "Custom…" entry, whose value is typed in a box beside the dropdown.
+    fn with_custom(values: Vec<T>, label: impl Fn(&T) -> String) -> Self {
+        let labels = values.iter().map(|v| label(v).into()).chain(["Custom…".into()]).collect();
+        Self { values, labels }
+    }
+    /// A value that is not a preset selects "Custom…" when there is one.
     fn index(&self, v: &T) -> i32 {
-        self.values.iter().position(|x| x == v).unwrap_or(0) as i32
+        let custom = if self.labels.len() > self.values.len() { self.values.len() } else { 0 };
+        self.values.iter().position(|x| x == v).unwrap_or(custom) as i32
     }
     fn value(&self, i: i32) -> Option<T> {
         self.values.get(i as usize).cloned()
@@ -1507,6 +1537,7 @@ struct Choices {
     length: Choice<u32>,
     bitrate: Choice<u32>,
     encoder: Choice<String>,
+    codec: Choice<Codec>,
     capture: Choice<CaptureMode>,
     system_device: Choice<Option<String>>,
     microphone_device: Choice<Option<String>>,
@@ -2312,6 +2343,17 @@ mod tests {
         assert_eq!(title(&clip(r"C:\c\loose.mp4", "")), "loose");
         assert_eq!((clock(28), clock(725), clock(3723)), ("0:28".into(), "12:05".into(), "1:02:03".into()));
         assert_eq!(size(97_000_000), "92.5 MB");
+    }
+
+    #[test]
+    fn custom_choices() {
+        let c = Choice::with_custom(vec![30u32, 60], |v| format!("{v} FPS"));
+        assert_eq!(c.labels.len(), 3);
+        assert_eq!((c.index(&60), c.index(&75)), (1, 2), "a value that is no preset selects Custom");
+        assert_eq!((c.value(1), c.value(2)), (Some(60), None), "Custom's value is the typed one");
+        assert_eq!((custom(" 75 "), custom("fast")), (Some(75), None));
+        // Choices without Custom still list the current value instead.
+        assert_eq!(Choice::new(vec![1u32, 3], &5, |v| v.to_string()).index(&5), 2);
     }
 
     #[test]

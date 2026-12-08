@@ -1,4 +1,4 @@
-﻿//! Hardware H.264 encoding through a Media Foundation encoder MFT.
+﻿//! Hardware H.264 / HEVC / AV1 encoding through a Media Foundation encoder MFT.
 //!
 //! One code path covers NVIDIA NVENC, AMD AMF and Intel Quick Sync: each vendor
 //! ships a hardware MFT, and we pick the one bound to our D3D11 adapter.
@@ -21,12 +21,12 @@ use windows::{
             Variant::{VARIANT, VT_UI4},
         },
     },
-    core::{Interface, PWSTR, Result},
+    core::{GUID, Interface, PWSTR, Result},
 };
 
 use crate::{
     capture::{Gpu, Latest},
-    mux::Packet,
+    mux::{Codec, Packet},
 };
 
 #[derive(Clone, Debug)]
@@ -37,6 +37,53 @@ pub struct EncoderConfig {
     pub bitrate: u32,
     /// "auto", or a case-insensitive part of the encoder's name (e.g. "NVIDIA", "Quick Sync").
     pub preferred: String,
+    pub codec: Codec,
+}
+
+/// Media Foundation subtype and 8-bit 4:2:0 profile for a codec.
+fn codec_type(codec: Codec) -> (GUID, u32) {
+    match codec {
+        Codec::H264 => (MFVideoFormat_H264, eAVEncH264VProfile_High.0 as u32),
+        Codec::Hevc => (MFVideoFormat_HEVC, eAVEncH265VProfile_Main_420_8.0 as u32),
+        Codec::Av1 => (MFVideoFormat_AV1, eAVEncAV1VProfile_Main_420_8.0 as u32),
+    }
+}
+
+fn count_mfts(category: GUID, flags: MFT_ENUM_FLAG, input: Option<GUID>, output: Option<GUID>) -> usize {
+    let info = |g: GUID| MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: g };
+    let (input, output) = (input.map(info), output.map(info));
+    unsafe {
+        let mut list: *mut Option<IMFActivate> = null_mut();
+        let mut count = 0;
+        if MFTEnumEx(category, flags, input.as_ref().map(|i| i as *const _), output.as_ref().map(|o| o as *const _), &mut list, &mut count).is_err() {
+            return 0;
+        }
+        for i in 0..count as usize {
+            drop((*list.add(i)).take());
+        }
+        CoTaskMemFree(Some(list as _));
+        count as usize
+    }
+}
+
+/// Codecs this PC can record (a hardware encoder) and play back (any decoder: the player,
+/// thumbnails and sharing decode through Media Foundation). H.264 is always listed.
+pub fn available_codecs() -> Vec<Codec> {
+    // Checked once: the settings page asks on every change.
+    static CODECS: std::sync::OnceLock<Vec<Codec>> = std::sync::OnceLock::new();
+    CODECS.get_or_init(find_codecs).clone()
+}
+
+fn find_codecs() -> Vec<Codec> {
+    Codec::ALL
+        .into_iter()
+        .filter(|&c| {
+            let subtype = codec_type(c).0;
+            c == Codec::H264
+                || (count_mfts(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, Some(MFVideoFormat_NV12), Some(subtype)) > 0
+                    && count_mfts(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL, Some(subtype), None) > 0)
+        })
+        .collect()
 }
 
 /// NV12 input surfaces (~4 MB each at 1080p) are cycled round-robin. We start with
@@ -50,7 +97,7 @@ const KEY_INTERVAL: i64 = 20_000_000;
 
 pub struct HwEncoder {
     pub name: String,
-    /// Annex-B SPS/PPS from the output media type, if the encoder publishes it.
+    /// Parameter sets from the output media type, if the encoder publishes them.
     pub sequence_header: Option<Vec<u8>>,
     cfg: EncoderConfig,
     transform: IMFTransform,
@@ -287,8 +334,8 @@ impl HwEncoder {
             if self.sequence_header.is_none() {
                 self.sequence_header = self.transform.GetOutputCurrentType(0).ok().and_then(|t| blob(&t, &MF_MT_MPEG_SEQUENCE_HEADER));
             }
-            // IDR NAL presence is authoritative for H.264, regardless of MFT sample attributes.
-            let keyframe = crate::mux::nal_units(&data).any(|n| n.first().map(|b| b & 0x1f) == Some(5));
+            // The bitstream is authoritative, regardless of MFT sample attributes.
+            let keyframe = crate::mux::is_keyframe(self.cfg.codec, &data);
             if keyframe {
                 self.last_key = self.last_key.max(sample.GetSampleTime()?);
             }
@@ -332,7 +379,7 @@ unsafe fn blob(attrs: &IMFAttributes, key: &windows::core::GUID) -> Option<Vec<u
     }
 }
 
-/// Enumerates hardware H.264 encoders on our adapter and returns the first one
+/// Enumerates hardware encoders for the codec on our adapter and returns the first one
 /// that accepts the configuration, trying the preferred one first.
 unsafe fn open_encoder(luid: LUID, manager: &IMFDXGIDeviceManager, cfg: &EncoderConfig) -> Result<(String, IMFTransform)> {
     unsafe {
@@ -343,7 +390,7 @@ unsafe fn open_encoder(luid: LUID, manager: &IMFDXGIDeviceManager, cfg: &Encoder
         attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, luid_bytes)?;
 
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-        let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+        let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: codec_type(cfg.codec).0 };
         let mut list: *mut Option<IMFActivate> = null_mut();
         let mut count = 0;
         MFTEnum2(
@@ -363,7 +410,7 @@ unsafe fn open_encoder(luid: LUID, manager: &IMFDXGIDeviceManager, cfg: &Encoder
             candidates.sort_by_key(|(name, _)| !name.to_lowercase().contains(&want));
         }
 
-        let mut last_err = windows::core::Error::new(MF_E_TOPO_CODEC_NOT_FOUND, "no hardware H.264 encoder found for this GPU");
+        let mut last_err = windows::core::Error::new(MF_E_TOPO_CODEC_NOT_FOUND, format!("no hardware {} encoder found for this GPU", cfg.codec.label()));
         for (name, activate) in candidates {
             match activate.ActivateObject::<IMFTransform>().and_then(|t| configure(&t, manager, cfg).map(|_| t)) {
                 Ok(t) => return Ok((name, t)),
@@ -423,7 +470,7 @@ unsafe fn configure(t: &IMFTransform, manager: &IMFDXGIDeviceManager, cfg: &Enco
         t.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
 
         if let Ok(codec) = t.cast::<ICodecAPI>() {
-            // Optional knobs: an encoder that rejects one still produces valid H.264.
+            // Optional knobs: an encoder that rejects one still produces a valid stream.
             let set = |key: &windows::core::GUID, v: u32| {
                 let _ = set_u32(&codec, key, v);
             };
@@ -451,9 +498,10 @@ unsafe fn configure(t: &IMFTransform, manager: &IMFDXGIDeviceManager, cfg: &Enco
             Ok(mt)
         };
         // Encoders require the output type before the input type.
-        let out = video_type(&MFVideoFormat_H264)?;
+        let (subtype, profile) = codec_type(cfg.codec);
+        let out = video_type(&subtype)?;
         out.SetUINT32(&MF_MT_AVG_BITRATE, cfg.bitrate)?;
-        out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
         t.SetOutputType(0, &out, 0)?;
         t.SetInputType(0, &video_type(&MFVideoFormat_NV12)?, 0)?;
         Ok(())
@@ -518,7 +566,7 @@ mod tests {
         let (w, h) = (1920, 1200);
         let latest = std::sync::Mutex::new(Latest { texture: create_texture(&gpu.device, w, h).unwrap(), width: w, height: h, generation: 0 });
         stage("1 BGRA frame texture");
-        let cfg = EncoderConfig { width: w, height: h, fps: 60, bitrate: 20_000_000, preferred: "auto".into() };
+        let cfg = EncoderConfig { width: w, height: h, fps: 60, bitrate: 20_000_000, preferred: "auto".into(), codec: Codec::H264 };
         let parts = unsafe { create_processor(&gpu, &cfg).unwrap() };
         stage("video processor");
         drop(parts);
@@ -551,5 +599,36 @@ mod tests {
         assert!(enc.slots.len() >= (in_flight + 2).min(MAX_SLOTS), "a surface may be reused while the encoder still has it");
         drop(enc);
         stage("encoder dropped");
+    }
+
+    /// Records 3 s with every codec this PC offers and writes each to an MP4 in the temp folder.
+    #[test]
+    #[ignore = "needs a GPU with hardware encoders"]
+    fn records_each_available_codec() {
+        unsafe {
+            windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).ok().unwrap();
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+        }
+        let gpu = Gpu::new().unwrap();
+        let (w, h) = (1280, 720);
+        let latest = std::sync::Mutex::new(Latest { texture: create_texture(&gpu.device, w, h).unwrap(), width: w, height: h, generation: 0 });
+        for codec in available_codecs() {
+            let cfg = EncoderConfig { width: w, height: h, fps: 60, bitrate: 10_000_000, preferred: "auto".into(), codec };
+            let mut enc = HwEncoder::new(&gpu, cfg).unwrap();
+            let mut video = Vec::new();
+            for n in 0..180i64 {
+                enc.poll(&mut video).unwrap();
+                enc.encode(&latest, n * 166_667, 166_667).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            enc.poll(&mut video).unwrap();
+            let keys = video.iter().filter(|p| p.keyframe).count();
+            let path = std::env::temp_dir().join(format!("clipzero_codec_{codec:?}.mp4"));
+            let clip = crate::mux::Clip { codec, entry: None, width: w, height: h, fps: 60, sequence_header: enc.sequence_header.clone(), video, audio: vec![] };
+            let secs = crate::mux::write_mp4(&path, &clip).unwrap();
+            println!("{codec:?} via {}: {} packets, {keys} keyframes, {secs:.2} s -> {}", enc.name, clip.video.len(), path.display());
+            assert!(keys >= 2, "a keyframe at least every 2 s");
+        }
     }
 }

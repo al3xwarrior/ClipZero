@@ -440,9 +440,11 @@ export component SearchBox inherits Rectangle {
 export component SettingRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> hint;
-    min-height: 34px;
+    // The card measures rows at their full width, so a hint that wraps beside the control got
+    // one line's height and ran into the next row. The column's own measure uses its real width.
+    min-height: max(34px, text.preferred-height);
     spacing: 16px;
-    VerticalLayout {
+    text := VerticalLayout {
         alignment: center;
         horizontal-stretch: 1;
         Text { text: root.label; color: Theme.text; font-size: 13px; wrap: word-wrap; }

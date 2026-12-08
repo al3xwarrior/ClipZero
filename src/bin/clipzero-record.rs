@@ -18,7 +18,7 @@ use windows::Win32::{
     UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
 };
 
-const USAGE: &str = "usage: clipzero-record [--seconds N] [--fps N] [--bitrate-mbps N] [--height N] [--mic] [--no-audio] [--encoder NAME] [--out FILE]";
+const USAGE: &str = "usage: clipzero-record [--seconds N] [--fps N] [--bitrate-mbps N] [--height N] [--mic] [--no-audio] [--encoder NAME] [--codec h264|hevc|av1] [--game-pid PID] [--out FILE]";
 
 fn main() {
     if let Err(e) = run() {
@@ -39,7 +39,9 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         microphone: false,
         system_device: None,
         microphone_device: None,
+        game_pid: None,
         encoder: "auto".into(),
+        codec: Default::default(),
         stats_interval: Duration::from_secs(1),
     };
     let mut it = std::env::args().skip(1);
@@ -51,6 +53,8 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--bitrate-mbps" => cfg.bitrate = value()?.parse::<u32>()? * 1_000_000,
             "--height" => cfg.height = Some(value()?.parse()?),
             "--encoder" => cfg.encoder = value()?,
+            "--game-pid" => cfg.game_pid = Some(value()?.parse()?),
+            "--codec" => cfg.codec = serde_json::from_value(serde_json::Value::String(value()?)).map_err(|_| USAGE)?,
             "--out" => out = value()?.into(),
             "--mic" => cfg.microphone = true,
             "--no-audio" => cfg.system_audio = false,

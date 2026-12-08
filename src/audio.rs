@@ -8,7 +8,8 @@
 //!   clock drift and gaps are corrected to within `MAX_DRIFT`.
 //!
 //! Device loss and default-device changes restart capture on the new default
-//! device without interrupting the stream.
+//! device without interrupting the stream. Game-only audio uses process loopback
+//! (Windows 10 2004+) and falls back to the whole output device where that fails.
 
 use std::{
     sync::{
@@ -21,14 +22,15 @@ use std::{
 use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
-        Foundation::{HANDLE, PROPERTYKEY, WAIT_OBJECT_0},
+        Foundation::{E_FAIL, HANDLE, PROPERTYKEY, WAIT_OBJECT_0},
         Media::{Audio::*, MediaFoundation::*},
         System::{
-            Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ},
+            Com::{BLOB, CLSCTX_ALL, IAgileObject, IAgileObject_Impl, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ, StructuredStorage::PROPVARIANT},
             Threading::{CreateEventW, WaitForSingleObject},
+            Variant::VT_BLOB,
         },
     },
-    core::{GUID, Interface, PCWSTR, Result},
+    core::{GUID, HRESULT, Interface, PCWSTR, Ref, Result},
 };
 
 use crate::{
@@ -42,6 +44,8 @@ use crate::{
 pub enum Source {
     /// Everything played on the default output device (WASAPI loopback).
     System,
+    /// Only what this process and its child processes play (process loopback).
+    Game(u32),
     Microphone,
 }
 
@@ -77,23 +81,28 @@ pub fn list_devices(source: Source) -> Vec<(String, String)> {
 }
 
 /// `device`: endpoint id to record from, or None to follow the Windows default device.
-pub fn spawn(source: Source, device: Option<String>, track: usize, t0: i64, replay: Arc<Mutex<Replay>>, stop: Arc<AtomicBool>, events: EventSink) -> std::thread::JoinHandle<()> {
+pub fn spawn(mut source: Source, device: Option<String>, track: usize, t0: i64, replay: Arc<Mutex<Replay>>, stop: Arc<AtomicBool>, events: EventSink) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name(format!("audio-{source:?}"))
         .spawn(move || {
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            let warn = |msg: String| events(SessionEvent::Warning(format!("{source:?} audio: {msg}")));
+            let warn = |source: Source, msg: String| events(SessionEvent::Warning(format!("{source:?} audio: {msg}")));
             let encoder = match AacEncoder::new() {
                 Ok(e) => e,
-                Err(e) => return warn(format!("AAC encoder unavailable, track disabled: {e}")),
+                Err(e) => return warn(source, format!("AAC encoder unavailable, track disabled: {e}")),
             };
             let mut feeder = Feeder { encoder, next: 0, t0, out: Vec::new(), track, replay };
             let mut last_error = String::new();
             while !stop.load(Ordering::Relaxed) {
                 if let Err(e) = capture_device(source, device.as_deref(), &mut feeder, &stop) {
                     let msg = e.message().to_string();
+                    if let Source::Game(_) = source {
+                        warn(source, format!("game-only capture unavailable ({msg}); recording all sounds instead"));
+                        source = Source::System;
+                        continue;
+                    }
                     if msg != last_error {
-                        warn(format!("{msg} (retrying; recording silence meanwhile)"));
+                        warn(source, format!("{msg} (retrying; recording silence meanwhile)"));
                         if source == Source::Microphone
                             && let Some(why) = mic_problem(&e, device.as_deref())
                         {
@@ -159,24 +168,70 @@ impl IMMNotificationClient_Impl for DefaultWatch_Impl {
     }
 }
 
-/// Captures from the chosen (or current default) device until an error, a default-device change, or stop.
+/// Reports that ActivateAudioInterfaceAsync finished. Agile: Windows may call it from any thread.
+#[windows::core::implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+struct Activated(isize); // event handle
+
+impl IAgileObject_Impl for Activated_Impl {}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
+    fn ActivateCompleted(&self, _: Ref<IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
+        let _ = unsafe { windows::Win32::System::Threading::SetEvent(HANDLE(self.0 as _)) };
+        Ok(())
+    }
+}
+
+/// An audio client for what `pid` and its child processes play, whatever device they use.
+unsafe fn process_loopback(pid: u32) -> Result<IAudioClient> {
+    unsafe {
+        let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS { TargetProcessId: pid, ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE },
+            },
+        };
+        // Points at `params` on the stack: the windows crate's Drop (PropVariantClear) would free it.
+        let mut prop = std::mem::ManuallyDrop::new(PROPVARIANT::default());
+        (*prop.Anonymous.Anonymous).vt = VT_BLOB;
+        (*prop.Anonymous.Anonymous).Anonymous.blob = BLOB { cbSize: size_of_val(&params) as u32, pBlobData: &mut params as *mut _ as *mut u8 };
+        let done = OwnedHandle(CreateEventW(None, true, false, None)?);
+        let handler: IActivateAudioInterfaceCompletionHandler = Activated(done.0.0 as isize).into();
+        let op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&*prop), &handler)?;
+        if WaitForSingleObject(done.0, 5000) != WAIT_OBJECT_0 {
+            std::mem::forget(done); // a late callback still signals it
+            return Err(windows::core::Error::new(E_FAIL, "process loopback activation timed out"));
+        }
+        let (mut hr, mut client) = (HRESULT(0), None);
+        op.GetActivateResult(&mut hr, &mut client)?;
+        hr.ok()?;
+        client.ok_or_else(|| windows::core::Error::new(E_FAIL, "process loopback returned no client"))?.cast()
+    }
+}
+
+/// Captures from the chosen (or current default) device, or from the game, until an error, a
+/// default-device change, or stop.
 fn capture_device(source: Source, chosen: Option<&str>, feeder: &mut Feeder, stop: &AtomicBool) -> Result<()> {
     unsafe {
-        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let flow = if source == Source::System { eRender } else { eCapture };
-        // Following the default device: Windows says when it changes (registered before the
-        // device is opened, so a change in between is not missed).
         let default_changed = Arc::new(AtomicBool::new(false));
-        let _watch = match chosen {
-            None => Some(DefaultWatch::register(&enumerator, flow, default_changed.clone())?),
-            Some(_) => None,
+        let (client, _watch): (IAudioClient, _) = match source {
+            Source::Game(pid) => (process_loopback(pid)?, None),
+            _ => {
+                let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let flow = if source == Source::System { eRender } else { eCapture };
+                // Following the default device: Windows says when it changes (registered before the
+                // device is opened, so a change in between is not missed).
+                let watch = match chosen {
+                    None => Some(DefaultWatch::register(&enumerator, flow, default_changed.clone())?),
+                    Some(_) => None,
+                };
+                // A chosen device that is unplugged fails here: the caller records silence and retries.
+                let device = match chosen {
+                    Some(id) => enumerator.GetDevice(&windows::core::HSTRING::from(id))?,
+                    None => enumerator.GetDefaultAudioEndpoint(flow, eConsole)?,
+                };
+                (device.Activate(CLSCTX_ALL, None)?, watch)
+            }
         };
-        // A chosen device that is unplugged fails here: the caller records silence and retries.
-        let device = match chosen {
-            Some(id) => enumerator.GetDevice(&windows::core::HSTRING::from(id))?,
-            None => enumerator.GetDefaultAudioEndpoint(flow, eConsole)?,
-        };
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         // Ask Windows to convert whatever the device mix format is to 48 kHz 16-bit stereo.
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -188,7 +243,7 @@ fn capture_device(source: Source, chosen: Option<&str>, feeder: &mut Feeder, sto
             cbSize: 0,
         };
         let mut flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        if source == Source::System {
+        if source != Source::Microphone {
             flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
         }
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)?;
@@ -484,6 +539,50 @@ mod tests {
         assert_eq!(align(48_000, 48_000 - MAX_DRIFT), (0, 0));
         assert_eq!(align(48_000, 52_800), (4_800, 0), "100 ms gap is filled with silence");
         assert_eq!(align(48_000, 43_200), (0, 4_800), "100 ms ahead drops the overlap");
+    }
+
+    /// Captures 2 s of what process CLIPZERO_TEST_PID plays and prints the strength of a 440 Hz and
+    /// a 1000 Hz tone, so another process playing the other tone can be shown to be left out.
+    #[test]
+    #[ignore = "needs a process playing audio"]
+    fn game_only_capture() {
+        let pid: u32 = std::env::var("CLIPZERO_TEST_PID").expect("set CLIPZERO_TEST_PID").parse().unwrap();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let client = process_loopback(pid).unwrap();
+            let format = WAVEFORMATEX { wFormatTag: WAVE_FORMAT_PCM as u16, nChannels: 2, nSamplesPerSec: AUDIO_RATE, nAvgBytesPerSec: AUDIO_RATE * 4, nBlockAlign: 4, wBitsPerSample: 16, cbSize: 0 };
+            let flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            client.SetEventHandle(event).unwrap();
+            let capture: IAudioCaptureClient = client.GetService().unwrap();
+            client.Start().unwrap();
+            let (mut left, mut qpcs) = (Vec::new(), Vec::new());
+            let end = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < end {
+                let _ = WaitForSingleObject(event, 50);
+                while capture.GetNextPacketSize().unwrap() > 0 {
+                    let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut(), 0u32, 0u32, 0u64);
+                    capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc)).unwrap();
+                    if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 == 0 {
+                        left.extend(std::slice::from_raw_parts(data as *const i16, frames as usize * 2).iter().step_by(2).map(|&s| s as f64));
+                    }
+                    qpcs.push(qpc as i64);
+                    capture.ReleaseBuffer(frames).unwrap();
+                }
+            }
+            client.Stop().unwrap();
+            let goertzel = |f: f64| {
+                let k = 2.0 * (2.0 * std::f64::consts::PI * f / AUDIO_RATE as f64).cos();
+                let (mut s1, mut s2) = (0.0, 0.0);
+                for x in &left {
+                    (s1, s2) = (x + k * s1 - s2, s1);
+                }
+                (s1 * s1 + s2 * s2 - k * s1 * s2).sqrt() / left.len().max(1) as f64
+            };
+            let lag = (now_100ns() - qpcs.last().copied().unwrap_or(0)) as f64 / 1e4;
+            println!("{} samples, {} packets, last packet {lag:.0} ms old; 440 Hz {:.1}, 1000 Hz {:.1}", left.len(), qpcs.len(), goertzel(440.0), goertzel(1000.0));
+        }
     }
 
     #[test]

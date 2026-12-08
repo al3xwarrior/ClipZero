@@ -315,7 +315,7 @@ pub fn compress(r: &Request, cache: &Path, gpu: Option<&Gpu>, cancel: &AtomicBoo
     for attempt in 1..=ATTEMPTS {
         let mut step = |f: f32| progress(f, attempt);
         let result = encode(r, &p, &plan, &part, gpu, cancel, &mut step);
-        if let Err(e) = &result
+        let made = if let Err(e) = &result
             && gpu.is_some()
             && !cancel.load(Ordering::Relaxed)
         {
@@ -326,15 +326,25 @@ pub fn compress(r: &Request, cache: &Path, gpu: Option<&Gpu>, cancel: &AtomicBoo
         } else {
             result
         }
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&part);
-        })?;
-        let made = probe(&part).inspect_err(|_| {
-            let _ = std::fs::remove_file(&part);
-        })?;
+        .and_then(|()| probe(&part));
+        let made = match made {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                // A failed extra Maximum Quality pass still leaves the first pass's good copy.
+                if done.is_some() && !cancel.load(Ordering::Relaxed) {
+                    log(format!("share: pass {attempt} failed ({e}); keeping pass 1"));
+                    break;
+                }
+                return Err(e);
+            }
+        };
         log(format!("share: pass {attempt}: {}x{} {} fps {} kbps -> {} bytes (target {})", plan.width, plan.height, plan.fps, plan.video_bps / 1000, made.size, r.target));
         if (made.duration - (end - start)).abs() > 1.5 {
             let _ = std::fs::remove_file(&part);
+            if done.is_some() {
+                break; // keep pass 1
+            }
             return Err(format!("the compressed copy is {:.1} s long instead of {:.1} s", made.duration, end - start).into());
         }
         if made.size <= r.target {

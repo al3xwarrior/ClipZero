@@ -36,13 +36,21 @@ export struct UiSettings {
     fps: int,
     length: int,
     bitrate: int,
+    // Typed values for the "Custom…" entries of the four dropdowns above.
+    resolution-custom: string,
+    fps-custom: string,
+    length-custom: string,
+    bitrate-custom: string,
     encoder: int,
+    codec: int,
     capture: int,
     system-audio: bool,
+    game-audio-only: bool,
     system-device: int,
     microphone: bool,
     microphone-device: int,
     hotkey: string,
+    screenshot-hotkey: string,
 
     startup: bool,
     notifications: bool,
@@ -64,6 +72,97 @@ export struct UiSettings {
     // Indexes into the Storage page's cleanup options.
     cleanup-gb: int,
     cleanup-days: int,
+}
+
+// A dropdown whose last option is "Custom…": picking it shows a box for typing the value,
+// which is applied on Enter or when the box loses focus.
+component CustomDropdown inherits HorizontalLayout {
+    in property <[string]> options;
+    in property <int> current-index;
+    in property <string> custom-text;
+    in property <string> label;
+    in property <string> unit;
+    callback selected(int);
+    callback committed(string);
+    property <bool> custom: root.current-index == root.options.length - 1;
+    spacing: 8px;
+    horizontal-stretch: 0;
+    // Picking in the dropdown assigns its index and breaks the binding, so re-sync when a typed preset value snaps back.
+    changed current-index => { dropdown.current-index = self.current-index; }
+    dropdown := Dropdown {
+        width: root.custom ? 200px : 300px;
+        label: root.label;
+        options: root.options;
+        current-index: root.current-index;
+        selected(i) => { root.selected(i); }
+    }
+    if root.custom: LineEdit {
+        width: 92px;
+        input-type: number;
+        text: root.custom-text;
+        placeholder-text: root.unit;
+        accessible-label: root.label + " in " + root.unit;
+        accepted(t) => { root.committed(t); self.text = root.custom-text; }
+        changed has-focus => {
+            if (!self.has-focus) { root.committed(self.text); self.text = root.custom-text; }
+        }
+    }
+}
+
+// A key-combination field: click it (or press Space/Enter), then press the new keys; Esc cancels.
+component HotkeyBox inherits Rectangle {
+    in property <string> key;
+    in property <string> name;
+    out property <bool> capturing;
+    pure callback hotkey-for-key(string, bool, bool, bool, bool) -> string;
+    callback capturing-changed(bool);
+    callback chosen(string);
+    width: 160px;
+    height: 34px;
+    border-radius: 7px;
+    background: Theme.field;
+    border-width: 1px;
+    border-color: root.capturing ? Theme.accent : Theme.border;
+    animate border-color { duration: Theme.fast; }
+    accessible-role: button;
+    accessible-label: root.name + " hotkey: " + root.key;
+    accessible-action-default => { capture.start(); }
+    capture := FocusScope {
+        function start() {
+            root.capturing = true;
+            root.capturing-changed(true);
+            self.focus();
+        }
+        function stop() {
+            if (root.capturing) {
+                root.capturing = false;
+                root.capturing-changed(false);
+            }
+        }
+        focus-changed-event(reason) => {
+            if (!self.has-focus) { self.stop(); }
+        }
+        key-pressed(e) => {
+            if (!root.capturing) {
+                if (e.text == " " || e.text == "\n") { self.start(); return accept; }
+                return reject;
+            }
+            if (e.text == Key.Escape) { self.stop(); return accept; }
+            let key = root.hotkey-for-key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
+            if (key != "") {
+                root.chosen(key);
+                self.stop();
+            }
+            accept
+        }
+        TouchArea { mouse-cursor: pointer; clicked => { capture.start(); } }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        Text { text: root.capturing ? "Press keys…" : root.key; color: root.capturing ? Theme.accent-text : Theme.text; font-size: 13px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+        Icon { d: Icons.pencil; y: (parent.height - self.height) / 2; width: 15px; height: 15px; color: Theme.muted; }
+    }
 }
 
 component NavItem inherits Rectangle {
@@ -262,6 +361,7 @@ export component MainWindow inherits Window {
     in property <[string]> length-options;
     in property <[string]> bitrate-options;
     in property <[string]> encoder-options;
+    in property <[string]> codec-options;
     in property <[string]> capture-options: ["Game window only", "Entire monitor"];
     in property <[string]> output-devices;
     in property <[string]> input-devices;
@@ -384,7 +484,6 @@ export component MainWindow inherits Window {
     callback form-sign-in();
     callback form-cancel();
 
-    property <bool> capturing-hotkey;
     // The sidebar shows only icons in a narrow window.
     property <bool> compact: root.width < 1000px;
     property <length> sidebar-width: root.page == 5 && root.player-theater ? 0px : compact ? 64px : 170px;
@@ -686,26 +785,47 @@ export component MainWindow inherits Window {
                                 Text { text: "Changes apply when the next game starts recording."; color: Theme.faint; font-size: 12px; }
                                 SettingRow {
                                     label: "Resolution";
-                                    Dropdown { label: "Resolution"; options: root.resolution-options; current-index: root.settings.resolution; selected(i) => { root.settings.resolution = i; root.settings-changed(); } }
+                                    CustomDropdown {
+                                        label: "Resolution"; unit: "height px"; options: root.resolution-options; current-index: root.settings.resolution; custom-text: root.settings.resolution-custom;
+                                        selected(i) => { root.settings.resolution = i; root.settings-changed(); }
+                                        committed(t) => { root.settings.resolution-custom = t; root.settings-changed(); }
+                                    }
                                 }
                                 SettingRow {
                                     label: "Frame rate";
-                                    Dropdown { label: "Frame rate"; options: root.fps-options; current-index: root.settings.fps; selected(i) => { root.settings.fps = i; root.settings-changed(); } }
+                                    CustomDropdown {
+                                        label: "Frame rate"; unit: "FPS"; options: root.fps-options; current-index: root.settings.fps; custom-text: root.settings.fps-custom;
+                                        selected(i) => { root.settings.fps = i; root.settings-changed(); }
+                                        committed(t) => { root.settings.fps-custom = t; root.settings-changed(); }
+                                    }
                                 }
                                 SettingRow {
                                     label: "Clip length";
                                     hint: root.buffer-hint;
-                                    Dropdown { label: "Clip length"; options: root.length-options; current-index: root.settings.length; selected(i) => { root.settings.length = i; root.settings-changed(); } }
+                                    CustomDropdown {
+                                        label: "Clip length"; unit: "seconds"; options: root.length-options; current-index: root.settings.length; custom-text: root.settings.length-custom;
+                                        selected(i) => { root.settings.length = i; root.settings-changed(); }
+                                        committed(t) => { root.settings.length-custom = t; root.settings-changed(); }
+                                    }
                                 }
                                 SettingRow {
                                     label: "Bitrate";
-                                    hint: "Higher looks better and makes bigger files.";
-                                    Dropdown { label: "Bitrate"; options: root.bitrate-options; current-index: root.settings.bitrate; selected(i) => { root.settings.bitrate = i; root.settings-changed(); } }
+                                    hint: "Higher looks better and makes bigger files. Custom: 1 to 150 Mbps.";
+                                    CustomDropdown {
+                                        label: "Bitrate"; unit: "Mbps"; options: root.bitrate-options; current-index: root.settings.bitrate; custom-text: root.settings.bitrate-custom;
+                                        selected(i) => { root.settings.bitrate = i; root.settings-changed(); }
+                                        committed(t) => { root.settings.bitrate-custom = t; root.settings-changed(); }
+                                    }
                                 }
                                 SettingRow {
                                     label: "Encoder";
-                                    hint: "Hardware H.264 encoders found on this PC.";
+                                    hint: "Hardware video encoders found on this PC.";
                                     Dropdown { label: "Encoder"; options: root.encoder-options; current-index: root.settings.encoder; selected(i) => { root.settings.encoder = i; root.settings-changed(); } }
+                                }
+                                SettingRow {
+                                    label: "Video format";
+                                    hint: "HEVC and AV1 keep the same quality in about 40% smaller files, but some apps and sites can't play them. Compress & Share always makes H.264.";
+                                    Dropdown { label: "Video format"; options: root.codec-options; current-index: root.settings.codec; selected(i) => { root.settings.codec = i; root.settings-changed(); } }
                                 }
                                 SettingRow {
                                     label: "Capture";
@@ -723,6 +843,11 @@ export component MainWindow inherits Window {
                                     label: "Record game audio";
                                     hint: "Everything playing on the output device, on its own track.";
                                     Switch { y: (parent.height - self.height) / 2; label: "Record game audio"; checked: root.settings.system-audio; toggled(on) => { root.settings.system-audio = on; root.settings-changed(); } }
+                                }
+                                SettingRow {
+                                    label: "Game sounds only";
+                                    hint: "Leaves voice chat, music and other apps out of the game track. If Windows can't separate them, everything is recorded.";
+                                    Switch { y: (parent.height - self.height) / 2; enabled: root.settings.system-audio; label: "Game sounds only"; checked: root.settings.game-audio-only; toggled(on) => { root.settings.game-audio-only = on; root.settings-changed(); } }
                                 }
                                 SettingRow {
                                     label: "Output device";
@@ -856,55 +981,24 @@ export component MainWindow inherits Window {
                                 CardTitle { text: "Keybinds"; icon: Icons.keyboard; }
                                 SettingRow {
                                     label: "Quick Clip (save the last moments)";
-                                    hint: root.capturing-hotkey ? "Press the new key combination, or Esc to cancel." : "Works everywhere, also inside games.";
-                                    hotkey-box := Rectangle {
-                                        width: 160px;
-                                        height: 34px;
-                                        border-radius: 7px;
-                                        background: Theme.field;
-                                        border-width: 1px;
-                                        border-color: root.capturing-hotkey ? Theme.accent : Theme.border;
-                                        animate border-color { duration: Theme.fast; }
-                                        accessible-role: button;
-                                        accessible-label: "Quick Clip hotkey: " + root.settings.hotkey;
-                                        accessible-action-default => { capture.start(); }
-                                        capture := FocusScope {
-                                            function start() {
-                                                root.capturing-hotkey = true;
-                                                root.hotkey-capturing(true);
-                                                self.focus();
-                                            }
-                                            function stop() {
-                                                if (root.capturing-hotkey) {
-                                                    root.capturing-hotkey = false;
-                                                    root.hotkey-capturing(false);
-                                                }
-                                            }
-                                            focus-changed-event(reason) => {
-                                                if (!self.has-focus) { self.stop(); }
-                                            }
-                                            key-pressed(e) => {
-                                                if (!root.capturing-hotkey) {
-                                                    if (e.text == " " || e.text == "\n") { self.start(); return accept; }
-                                                    return reject;
-                                                }
-                                                if (e.text == Key.Escape) { self.stop(); return accept; }
-                                                let key = root.hotkey-for-key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
-                                                if (key != "") {
-                                                    root.settings.hotkey = key;
-                                                    self.stop();
-                                                    root.settings-changed();
-                                                }
-                                                accept
-                                            }
-                                            TouchArea { mouse-cursor: pointer; clicked => { capture.start(); } }
-                                        }
-                                        HorizontalLayout {
-                                            padding-left: 12px;
-                                            padding-right: 10px;
-                                            Text { text: root.capturing-hotkey ? "Press keys…" : root.settings.hotkey; color: root.capturing-hotkey ? Theme.accent-text : Theme.text; font-size: 13px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                                            Icon { d: Icons.pencil; y: (parent.height - self.height) / 2; width: 15px; height: 15px; color: Theme.muted; }
-                                        }
+                                    hint: clip-key.capturing ? "Press the new key combination, or Esc to cancel." : "Works everywhere, also inside games.";
+                                    clip-key := HotkeyBox {
+                                        key: root.settings.hotkey;
+                                        name: "Quick Clip";
+                                        hotkey-for-key(t, c, a, s, m) => { return root.hotkey-for-key(t, c, a, s, m); }
+                                        capturing-changed(on) => { root.hotkey-capturing(on); }
+                                        chosen(key) => { root.settings.hotkey = key; root.settings-changed(); }
+                                    }
+                                }
+                                SettingRow {
+                                    label: "Screenshot";
+                                    hint: shot-key.capturing ? "Press the new key combination, or Esc to cancel." : "Saves a PNG of the game being recorded, next to its clips.";
+                                    shot-key := HotkeyBox {
+                                        key: root.settings.screenshot-hotkey;
+                                        name: "Screenshot";
+                                        hotkey-for-key(t, c, a, s, m) => { return root.hotkey-for-key(t, c, a, s, m); }
+                                        capturing-changed(on) => { root.hotkey-capturing(on); }
+                                        chosen(key) => { root.settings.screenshot-hotkey = key; root.settings-changed(); }
                                     }
                                 }
                             }

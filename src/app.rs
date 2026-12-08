@@ -61,8 +61,10 @@ const WM_CLIP_DONE: u32 = WM_APP + 3;
 const WM_GAME_EXIT: u32 = WM_APP + 4;
 const WM_FOREGROUND: u32 = WM_APP + 5;
 const WM_SECOND_INSTANCE: u32 = WM_APP + 6;
+const WM_SHOT_DONE: u32 = WM_APP + 7;
 const CLASS: PCWSTR = w!("ClipZero.Background");
 const HOTKEY_ID: i32 = 1;
+const SHOT_HOTKEY_ID: i32 = 2;
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 const ICON_WHITE_PNG: &[u8] = include_bytes!("../assets/icon-white.png");
 /// The accent colors (Settings › Appearance), as 0xRRGGBB: the window's Theme.accents and the tray icon.
@@ -122,6 +124,17 @@ fn main_hwnd() -> HWND {
 }
 
 /// The clip-saved sound: two short rising notes, made here so it plays even with Windows sounds off.
+/// Writes BGRA rows as an RGB PNG (captured frames have no meaningful alpha).
+fn write_png(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let rgb: Vec<u8> = bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect();
+    let mut png = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path)?), w, h);
+    png.set_color(png::ColorType::Rgb);
+    // Fast: a 4K frame compresses in a fraction of a second while a game runs.
+    png.set_compression(png::Compression::Fast);
+    png.write_header()?.write_image_data(&rgb)?;
+    Ok(())
+}
+
 fn chime() {
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     static WAV: OnceLock<Vec<u8>> = OnceLock::new();
@@ -168,6 +181,21 @@ fn chime_wav() -> Vec<u8> {
 
 #[cfg(test)]
 mod chime_tests {
+    use super::*;
+    #[test]
+    fn screenshots_are_rgb_pngs() {
+        let path = std::env::temp_dir().join(format!("clipzero_png_test_{}.png", std::process::id()));
+        // 3x2 BGRA: blue, green, red / white, black, grey; alpha is ignored.
+        let bgra = [255, 0, 0, 0, 0, 255, 0, 9, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 128, 128, 128, 7];
+        write_png(&path, 3, 2, &bgra).unwrap();
+        let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width, info.height, info.color_type), (3, 2, png::ColorType::Rgb));
+        assert_eq!(&buf[..18], &[0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 0, 0, 0, 128, 128, 128]);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn chime_is_a_valid_wav() {
         let w = super::chime_wav();
@@ -250,10 +278,17 @@ pub(crate) struct App {
     /// (window, tries): a foreground window that was not (yet) recordable is checked again.
     recheck: (isize, u32),
     recheck_timer: slint::Timer,
+    /// The (clip, screenshot) hotkeys last registered, so a key in use is reported once.
+    hotkeys_applied: [String; 2],
 }
 
 /// Runs the background app until the user exits it. Returns the process exit code.
 pub fn run() -> i32 {
+    // The uninstaller's "delete my data": the cloud secrets kept in Credential Manager.
+    if std::env::args().any(|a| a == "--forget") {
+        crate::cloud::secret::forget_all();
+        return 0;
+    }
     crate::log::init(&app_dir().join("clipzero.log"));
     std::panic::set_hook(Box::new(|info| log(format!("panic: {info}"))));
     unsafe {
@@ -399,6 +434,7 @@ unsafe fn create_app() -> windows::core::Result<()> {
             notify_timer: slint::Timer::default(),
             recheck: (0, 0),
             recheck_timer: slint::Timer::default(),
+            hotkeys_applied: Default::default(),
         };
         app.add_tray_icon();
         app.apply_settings();
@@ -508,6 +544,7 @@ impl App {
                 },
                 _ => {}
             },
+            WM_HOTKEY if wparam.0 == SHOT_HOTKEY_ID as usize => self.save_screenshot(),
             WM_HOTKEY => self.save_clip(),
             WM_COMMAND => self.command(wparam.0 & 0xffff),
             WM_FOREGROUND => self.on_foreground(HWND(wparam.0 as _)),
@@ -519,6 +556,10 @@ impl App {
             WM_CLIP_DONE => {
                 let result = *unsafe { Box::from_raw(wparam.0 as *mut Result<SavedClip, String>) };
                 self.on_clip_done(result);
+            }
+            WM_SHOT_DONE => {
+                let result = *unsafe { Box::from_raw(wparam.0 as *mut Result<PathBuf, String>) };
+                self.on_shot_done(result);
             }
             WM_SECOND_INSTANCE => self.show_window(None),
             m if m == self.taskbar_created => self.add_tray_icon(),
@@ -582,6 +623,7 @@ impl App {
 
     /// Replaces the settings: saves them and applies what takes effect immediately.
     pub(crate) fn set_settings(&mut self, new: Settings) {
+        let new = new.sanitized();
         if new == self.settings {
             return;
         }
@@ -680,24 +722,32 @@ impl App {
 
     /// While the window records a new hotkey, the current one must not fire.
     pub(crate) fn suspend_hotkey(&self) {
-        let _ = unsafe { UnregisterHotKey(Some(self.hwnd), HOTKEY_ID) };
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
+            let _ = UnregisterHotKey(Some(self.hwnd), SHOT_HOTKEY_ID);
+        }
     }
 
     /// Applies settings that take effect immediately: hotkey and autostart.
     pub(crate) fn apply_settings(&mut self) {
-        unsafe {
-            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
-            match hotkey::parse(&self.settings.hotkey) {
+        self.suspend_hotkey();
+        let keys = [self.settings.hotkey.clone(), self.settings.screenshot_hotkey.clone()];
+        for (i, (id, key)) in [HOTKEY_ID, SHOT_HOTKEY_ID].into_iter().zip(&keys).enumerate() {
+            // Every settings change registers the keys again; a problem is told once per key.
+            let new = self.hotkeys_applied[i] != *key;
+            match hotkey::parse(key) {
                 Some((mods, vk)) => {
-                    if RegisterHotKey(Some(self.hwnd), HOTKEY_ID, mods, vk).is_err() {
-                        let msg = format!("{} is already used by another app. Choose another key in Settings.", self.settings.hotkey);
+                    if unsafe { RegisterHotKey(Some(self.hwnd), id, mods, vk) }.is_err() && new {
+                        let msg = format!("{key} is already used by another app. Choose another key in Settings.");
                         log(&msg);
                         self.notify("Hotkey unavailable", &msg, true);
                     }
                 }
-                None => self.notify("Invalid hotkey", &format!("\"{}\" is not a valid hotkey, e.g. \"F8\" or \"Alt+F10\".", self.settings.hotkey), true),
+                None if new => self.notify("Invalid hotkey", &format!("\"{key}\" is not a valid hotkey, e.g. \"F8\" or \"Alt+F10\"."), true),
+                None => {}
             }
         }
+        self.hotkeys_applied = keys;
         if autostart::is_enabled() != self.settings.launch_on_startup
             && let Err(e) = autostart::set(self.settings.launch_on_startup)
         {
@@ -786,7 +836,9 @@ impl App {
             microphone: s.microphone,
             system_device: s.system_audio_device.clone(),
             microphone_device: s.microphone_device.clone(),
+            game_pid: s.game_audio_only.then_some(pid),
             encoder: s.encoder.clone(),
+            codec: s.codec,
             // Developer mode: recording stats every 10 s instead of every minute.
             stats_interval: Duration::from_secs(if s.developer_mode { 10 } else { 60 }),
         };
@@ -907,6 +959,54 @@ impl App {
             })();
             post_boxed(WM_CLIP_DONE, result.map_err(|e| e.to_string()));
         }));
+    }
+
+    /// Saves the game's current frame as a PNG next to its clips.
+    pub(crate) fn save_screenshot(&mut self) {
+        let Some(r) = &self.rec else {
+            let why = if self.paused { "Recording is paused." } else { "Screenshots are taken of the game being recorded. No game detected." };
+            return self.notify("Not recording", why, true);
+        };
+        let frame = r.session.screenshot();
+        let game = r.game.name.clone();
+        let dir = self.settings.clips_dir.join(sanitize(&game));
+        let base = format!("{} {}", sanitize(&game), timestamp());
+        self.saves.retain(|h| !h.is_finished());
+        self.saves.push(std::thread::spawn(move || {
+            let result = (|| -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+                let (w, h, bgra) = frame.recv_timeout(Duration::from_secs(3)).map_err(|_| "the recording stopped")??;
+                std::fs::create_dir_all(&dir)?;
+                let path = (1..).map(|i| dir.join(if i == 1 { format!("{base}.png") } else { format!("{base} ({i}).png") })).find(|p| !p.exists()).unwrap();
+                let part = path.with_extension("png.part");
+                write_png(&part, w, h, &bgra).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&part);
+                })?;
+                std::fs::rename(&part, &path)?;
+                Ok(path)
+            })();
+            post_boxed(WM_SHOT_DONE, result.map_err(|e| e.to_string()));
+        }));
+    }
+
+    fn on_shot_done(&mut self, result: Result<PathBuf, String>) {
+        match result {
+            Ok(path) => {
+                log(format!("saved screenshot {}", path.display()));
+                if self.settings.save_sound {
+                    chime();
+                }
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                self.notify("Screenshot saved", &format!("{name}\nClick to show in folder."), false);
+                if let Some(ui) = &self.ui {
+                    ui.toast("Screenshot saved");
+                }
+                self.last_clip = Some(path); // what clicking the notification shows
+            }
+            Err(e) => {
+                log(format!("screenshot failed: {e}"));
+                self.notify("Could not save screenshot", &e, true);
+            }
+        }
     }
 
     fn on_clip_done(&mut self, result: Result<SavedClip, String>) {
@@ -1224,6 +1324,7 @@ impl App {
         unsafe {
             let _ = UnhookWinEvent(self.event_hook);
             let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
+            let _ = UnregisterHotKey(Some(self.hwnd), SHOT_HOTKEY_ID);
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.icon_data());
             let _ = DestroyIcon(self.small_icon);
             let _ = DestroyIcon(self.large_icon);

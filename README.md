@@ -62,8 +62,11 @@ The window has five pages:
   Copies live in `%LOCALAPPDATA%\ClipZero\Shared`; the clip itself is never changed.
 - **Games**: the games ClipZero records. Turn any of them off, or *Add game…*
   to pick any `.exe`.
-- **Settings**: resolution, frame rate, clip length, bitrate, encoder, capture
-  mode, audio tracks and devices, the Quick Clip hotkey, startup, notifications,
+- **Settings**: resolution, frame rate, clip length, bitrate, encoder, video
+  format (H.264, or HEVC/AV1 when the PC can encode and play them: same quality
+  in about 40% smaller files), capture mode, audio tracks and devices, game
+  sounds only (leaves voice chat and music out), the Quick Clip and Screenshot
+  hotkeys, startup, notifications,
   clips folder, and Sharing (default size and mode, preparing new clips
   in the background, waiting while gaming, how long compressed copies are kept).
 - **Storage**: space used by clips, per game, and free space on the drive;
@@ -103,15 +106,18 @@ ClipZero is not running:
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `replay_seconds` | `30` | Length of saved clips (5–600) |
+| `replay_seconds` | `30` | Length of saved clips (5–1800; shortened so the buffer stays under 4 GB at the chosen bitrate) |
 | `fps` | `60` | Recording frame rate (10–240) |
-| `bitrate_mbps` | `20` | Video bitrate |
-| `height` | `null` | Output height, e.g. `1080`; `null` = monitor's native resolution |
+| `bitrate_mbps` | `20` | Video bitrate (1–150) |
+| `height` | `null` | Output height (240–4320), e.g. `1080`; `null` = monitor's native resolution |
 | `encoder` | `"auto"` | Or part of the hardware encoder's name: `"NVIDIA"`, `"AMD"`, `"Quick Sync"` |
+| `codec` | `"h264"` | `"hevc"` or `"av1"`: recorded at 60% of `bitrate_mbps`; falls back to H.264 if the GPU can't |
 | `capture` | `"window"` | `"window"` records only the game window; `"monitor"` the whole screen |
 | `system_audio` / `microphone` | `true` / `false` | Separate audio tracks in the clip |
 | `system_audio_device` / `microphone_device` | `null` | Audio endpoint id; `null` follows the Windows default |
+| `game_audio_only` | `false` | Game track records only the game's process tree (Windows 10 2004+; else everything) |
 | `hotkey` | `"F8"` | e.g. `"Alt+F10"`, `"Ctrl+Shift+S"` |
+| `screenshot_hotkey` | `"Ctrl+F8"` | Saves a PNG of the recorded game next to its clips |
 | `clips_dir` | `Videos\ClipZero` | Where clips are saved |
 | `launch_on_startup` | `false` | Start with Windows (also in the tray menu) |
 | `notifications` | `true` | Errors are always shown |
@@ -133,7 +139,7 @@ window opens. Thumbnails come from Windows' own thumbnail cache.
 ## How it records
 
 ```
-Windows Graphics Capture ──GPU copy──▶ D3D11 video processor ──NV12──▶ hardware H.264 encoder (MFT)
+Windows Graphics Capture ──GPU copy──▶ D3D11 video processor ──NV12──▶ hardware H.264/HEVC/AV1 encoder (MFT)
    (game window texture)                (color convert + scale)          NVENC / AMF / Quick Sync
                                                                                   │
 WASAPI (system loopback, microphone) ──▶ AAC encoder ─────────────┐               │ compressed packets

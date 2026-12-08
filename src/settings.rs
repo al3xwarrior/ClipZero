@@ -70,14 +70,20 @@ pub struct Settings {
     pub height: Option<u32>,
     /// "auto" or part of the hardware encoder's name, e.g. "NVIDIA", "AMD", "Quick Sync".
     pub encoder: String,
+    /// Video format of new clips. HEVC and AV1 are offered when the PC can encode and play them.
+    pub codec: crate::mux::Codec,
     pub capture: CaptureMode,
     pub system_audio: bool,
+    /// Record only the game's own sounds (not voice chat or music) when Windows supports it.
+    pub game_audio_only: bool,
     pub microphone: bool,
     /// Audio endpoint ids; null follows the Windows default device.
     pub system_audio_device: Option<String>,
     pub microphone_device: Option<String>,
     /// Global hotkey that saves a clip, e.g. "F8", "Alt+F10", "Ctrl+Shift+S".
     pub hotkey: String,
+    /// Global hotkey that saves a screenshot of the game being recorded.
+    pub screenshot_hotkey: String,
     pub clips_dir: PathBuf,
     pub launch_on_startup: bool,
     pub notifications: bool,
@@ -136,12 +142,15 @@ impl Default for Settings {
             bitrate_mbps: 20,
             height: None,
             encoder: "auto".into(),
+            codec: Default::default(),
             capture: CaptureMode::Window,
             system_audio: true,
+            game_audio_only: false,
             microphone: true,
             system_audio_device: None,
             microphone_device: None,
             hotkey: "F8".into(),
+            screenshot_hotkey: "Ctrl+F8".into(),
             clips_dir: videos_dir().join("ClipZero"),
             launch_on_startup: false,
             notifications: true,
@@ -191,6 +200,9 @@ pub fn app_dir() -> PathBuf {
     PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("ClipZero")
 }
 
+/// The replay buffer's limit in megabits (4 GB).
+const MAX_BUFFER_MBIT: u32 = 32_000;
+
 impl Settings {
     pub fn path() -> PathBuf {
         app_dir().join("settings.json")
@@ -225,14 +237,18 @@ impl Settings {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, serde_json::to_string_pretty(self).map_err(std::io::Error::other)?)
+        // Written beside and renamed over the old file, so a crash mid-write never leaves it half written.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self).map_err(std::io::Error::other)?)?;
+        std::fs::rename(&tmp, path)
     }
 
-    /// Clamps values to ranges the pipeline supports.
-    fn sanitized(mut self) -> Self {
-        self.replay_seconds = self.replay_seconds.clamp(5, 600);
+    /// Clamps values to ranges the pipeline supports. The replay buffer stays under 4 GB
+    /// (seconds x bitrate), which keeps RAM use sane and saved clips under the MP4 32-bit limit.
+    pub fn sanitized(mut self) -> Self {
         self.fps = self.fps.clamp(10, 240);
         self.bitrate_mbps = self.bitrate_mbps.clamp(1, 150);
+        self.replay_seconds = self.replay_seconds.clamp(5, (MAX_BUFFER_MBIT / self.bitrate_mbps).min(1800));
         self.height = self.height.map(|h| h.clamp(240, 4320));
         self
     }
@@ -250,6 +266,15 @@ mod tests {
         assert!(err.is_none());
         assert_eq!((s.fps, s.hotkey.as_str(), s.replay_seconds), (240, "Alt+F10", 30));
         assert_eq!(s.custom_games[0].exe, "mygame.exe");
+        s.save_to(&path).unwrap();
+        assert!(!path.with_extension("json.tmp").exists(), "the temporary file is renamed into place");
+        assert_eq!(Settings::load_from(&path).0, s, "saving over an existing file");
+
+        // Custom values beyond what the pipeline can hold are pulled back.
+        let s = Settings { replay_seconds: 600, bitrate_mbps: 150, ..Default::default() }.sanitized();
+        assert_eq!((s.replay_seconds, s.bitrate_mbps), (213, 150), "4 GB at 150 Mbps");
+        assert_eq!(Settings { replay_seconds: 99_999, bitrate_mbps: 6, ..Default::default() }.sanitized().replay_seconds, 1800);
+        assert_eq!(Settings { replay_seconds: 75, fps: 75, ..Default::default() }.sanitized().replay_seconds, 75, "in range: unchanged");
 
         std::fs::write(&path, "{ not json").unwrap();
         let (s, err) = Settings::load_from(&path);

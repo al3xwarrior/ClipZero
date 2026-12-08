@@ -13,6 +13,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -25,10 +26,10 @@ use windows::Win32::System::{
 
 use crate::{
     audio,
-    capture::{Capture, Gpu, Target},
+    capture::{Capture, Gpu, Target, read_back},
     diag::ProcessMonitor,
     encoder::{EncoderConfig, HwEncoder},
-    mux::Clip,
+    mux::{Clip, Codec},
     replay::Replay,
 };
 
@@ -55,7 +56,10 @@ pub struct SessionConfig {
     /// Endpoint ids; None follows the Windows default device.
     pub system_device: Option<String>,
     pub microphone_device: Option<String>,
+    /// Record only this process's sounds on the game audio track (falls back to the device).
+    pub game_pid: Option<u32>,
     pub encoder: String,
+    pub codec: Codec,
     /// How often a diagnostics line is emitted.
     pub stats_interval: Duration,
 }
@@ -75,9 +79,14 @@ pub enum SessionEvent {
 
 pub type EventSink = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
+/// A captured frame as (width, height, BGRA rows), or why there is none.
+pub type Screenshot = Result<(u32, u32, Vec<u8>), String>;
+type ShotRequest = Arc<Mutex<Option<mpsc::Sender<Screenshot>>>>;
+
 pub struct Session {
     replay: Arc<Mutex<Replay>>,
     stop: Arc<AtomicBool>,
+    shot: ShotRequest,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -85,7 +94,7 @@ impl Session {
     pub fn start(cfg: SessionConfig, events: EventSink) -> Self {
         let (t0, start) = (now_100ns(), Instant::now());
         let sources: Vec<(audio::Source, Option<String>)> = [
-            (cfg.system_audio, audio::Source::System, cfg.system_device.clone()),
+            (cfg.system_audio, cfg.game_pid.map_or(audio::Source::System, audio::Source::Game), cfg.system_device.clone()),
             (cfg.microphone, audio::Source::Microphone, cfg.microphone_device.clone()),
         ]
         .into_iter()
@@ -99,19 +108,27 @@ impl Session {
         for (track, (source, device)) in sources.into_iter().enumerate() {
             threads.push(audio::spawn(source, device, track, t0, replay.clone(), stop.clone(), events.clone()));
         }
-        let (r, s) = (replay.clone(), stop.clone());
+        let shot = ShotRequest::default();
+        let (r, s, sh) = (replay.clone(), stop.clone(), shot.clone());
         threads.push(
             std::thread::Builder::new()
                 .name("video".into())
                 .spawn(move || {
                     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                    if let Err(e) = video_thread(&cfg, start, &r, &s, &events) {
+                    if let Err(e) = video_thread(&cfg, start, &r, &s, &sh, &events) {
                         events(SessionEvent::Failed(e.to_string()));
                     }
                 })
                 .expect("spawn video thread"),
         );
-        Self { replay, stop, threads }
+        Self { replay, stop, shot, threads }
+    }
+
+    /// Asks the video thread for the latest captured frame (at capture size, not scaled).
+    pub fn screenshot(&self) -> mpsc::Receiver<Screenshot> {
+        let (tx, rx) = mpsc::channel();
+        *self.shot.lock().unwrap() = Some(tx);
+        rx
     }
 
     /// Snapshot of the replay buffer; None until the first keyframe is encoded.
@@ -132,7 +149,7 @@ fn even(v: u32) -> u32 {
     (v & !1).max(2)
 }
 
-fn video_thread(cfg: &SessionConfig, start: Instant, replay: &Mutex<Replay>, stop: &AtomicBool, events: &EventSink) -> windows::core::Result<()> {
+fn video_thread(cfg: &SessionConfig, start: Instant, replay: &Mutex<Replay>, stop: &AtomicBool, shot: &ShotRequest, events: &EventSink) -> windows::core::Result<()> {
     let mut monitor = ProcessMonitor::new();
     let gpu = Gpu::new()?;
     let capture = Capture::start(&gpu, cfg.target, cfg.fps)?;
@@ -143,11 +160,19 @@ fn video_thread(cfg: &SessionConfig, start: Instant, replay: &Mutex<Replay>, sto
         Some(h) if h < mh => (even((mw as u64 * h as u64 / mh as u64) as u32), even(h)),
         _ => (even(mw), even(mh)),
     };
-    let ecfg = EncoderConfig { width, height, fps: cfg.fps, bitrate: cfg.bitrate, preferred: cfg.encoder.clone() };
-    let mut enc = HwEncoder::new(&gpu, ecfg)?;
+    let mut ecfg = EncoderConfig { width, height, fps: cfg.fps, bitrate: cfg.codec.bitrate(cfg.bitrate), preferred: cfg.encoder.clone(), codec: cfg.codec };
+    let mut enc = match HwEncoder::new(&gpu, ecfg.clone()) {
+        // HEVC/AV1 chosen on another PC, or the GPU refuses this size: record H.264 instead.
+        Err(e) if cfg.codec != Codec::H264 => {
+            events(SessionEvent::Warning(format!("{} encoder unavailable ({}); recording H.264", cfg.codec.label(), e.message())));
+            (ecfg.codec, ecfg.bitrate) = (Codec::H264, cfg.bitrate);
+            HwEncoder::new(&gpu, ecfg.clone())?
+        }
+        r => r?,
+    };
     {
         let mut r = replay.lock().unwrap();
-        (r.width, r.height, r.fps) = (width, height, cfg.fps);
+        (r.width, r.height, r.fps, r.codec) = (width, height, cfg.fps, ecfg.codec);
     }
     events(SessionEvent::Started { encoder: enc.name.clone(), width, height });
 
@@ -200,6 +225,11 @@ fn video_thread(cfg: &SessionConfig, start: Instant, replay: &Mutex<Replay>, sto
         }
         n += 1;
 
+        let request = shot.lock().unwrap().take();
+        if let Some(tx) = request {
+            let frame = if captured == 0 { Err("Nothing has been captured yet.".into()) } else { read_back(&gpu, &capture.latest).map_err(|e| e.message().to_string()) };
+            let _ = tx.send(frame);
+        }
         if capture.closed.load(Ordering::Relaxed) && !closed_reported {
             closed_reported = true;
             events(SessionEvent::CaptureClosed);

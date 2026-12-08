@@ -283,7 +283,10 @@ signs version + hash so an old release can't be passed off as newer.
 - **About 140 MB private memory once recording**, before the ring (bitrate × (buffer + 1 s)). Measured per stage at 1920×1200 (`memory_by_stage`, iGPU memory counts as private): D3D11 device 26 MB, captured-frame texture 14 MB, video processor 24 MB, 4 NV12 surfaces ~16 MB, Intel encoder MFT 18 MB, plus the WGC frame pool and buffers that fill while encoding. Most of it is driver allocations that only a different pipeline could avoid (e.g. a compute-shader conversion instead of the video processor).
 - **The video processor uses ~18% of the iGPU's video-processing engine** and 24 MB of memory for BGRA→NV12 conversion; a compute shader may be cheaper. Not tried yet.
 - **Colour metadata:** Intel's MFT writes no BT.709 VUI (`color_space=unknown`). Players assume BT.709 for HD, which matches what we encode.
-- **H.264 level limits:** monitors above 4096 px wide, e.g. 5120×1440, likely need `height` set or HEVC (planned).
+- **H.264 level limits:** monitors above 4096 px wide, e.g. 5120×1440, likely need `height` set or HEVC.
+- **HEVC/AV1 MP4s:** the mp4 crate only writes `avc1`, so `mux.rs` writes a placeholder and swaps in an `hvc1`/`av01` entry built from the bitstream (`hvcC` assumes 8-bit 4:2:0, which is all ClipZero encodes). Checked with ffprobe/ffmpeg and Media Foundation for HEVC from the Intel MFT; AV1 only against an SVT-AV1 stream, because this test PC has no AV1 MFT. The codec is offered only when a hardware encoder and a decoder exist, since the player, thumbnails and sharing decode through Media Foundation.
+- **Game sounds only** uses process loopback on the game's PID with its child processes. A game whose audio comes from a separate, unrelated process would record silence.
+- **Screenshots** are taken only while a game is recorded (they read the capture texture back), at the captured window's size.
 - The built-in game executable names come from common knowledge and are **not individually verified**. Corrections are welcome.
 
 ## Next tasks

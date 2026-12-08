@@ -178,8 +178,13 @@ impl<'a> Worker<'a> {
         Ok(Self { db, settings, on_update, folders: HashMap::new(), waiting: false })
     }
 
+    /// The newest jobs, for the window.
     fn jobs(&self) -> Vec<Job> {
-        let Ok(mut q) = self.db.prepare("SELECT id, path, provider, state, remote, url, error, size FROM jobs ORDER BY id DESC LIMIT 200") else { return vec![] };
+        self.query("ORDER BY id DESC LIMIT 200")
+    }
+
+    fn query(&self, tail: &str) -> Vec<Job> {
+        let Ok(mut q) = self.db.prepare(&format!("SELECT id, path, provider, state, remote, url, error, size FROM jobs {tail}")) else { return vec![] };
         q.query_map([], |r| {
             Ok(Job {
                 id: r.get(0)?,
@@ -308,9 +313,8 @@ impl<'a> Worker<'a> {
 
     /// The oldest queued job whose provider is still enabled.
     fn next_job(&self) -> Option<Job> {
-        let mut jobs = self.jobs();
-        jobs.reverse();
-        jobs.into_iter().find(|j| j.state == State::Queued && self.provider(&j.provider).is_some_and(|p| p.enabled))
+        // Straight from the table: the window's list holds only the newest 200 jobs.
+        self.query("WHERE state = 'queued' ORDER BY id").into_iter().find(|j| j.state == State::Queued && self.provider(&j.provider).is_some_and(|p| p.enabled))
     }
 
     fn upload(&mut self, mut job: Job, rx: &Receiver<Command>, pending: &mut Vec<Command>) {
@@ -396,13 +400,12 @@ impl<'a> Worker<'a> {
         if !self.settings.delete_after_upload {
             return;
         }
-        let jobs = self.jobs();
-        let complete = self
-            .settings
-            .providers
-            .iter()
-            .filter(|p| p.enabled)
-            .all(|p| jobs.iter().any(|j| j.path == path && j.provider == p.id && j.state == State::Done));
+        let done = |p: &Provider| {
+            self.db
+                .query_row("SELECT COUNT(*) FROM jobs WHERE path = ?1 AND provider = ?2 AND state = 'done'", params![path.to_string_lossy(), p.id], |r| r.get::<_, i64>(0))
+                .is_ok_and(|n| n > 0)
+        };
+        let complete = self.settings.providers.iter().filter(|p| p.enabled).all(done);
         if complete && crate::library::recycle(path).is_ok() {
             crate::log::log(format!("moved {} to the Recycle Bin after upload", path.display()));
             (self.on_update)(Update::Recycled(path.to_path_buf()));
@@ -420,5 +423,20 @@ mod tests {
         assert_eq!(prefix(""), "");
         let p = Provider { kind: ProviderKind::S3, endpoint: "https://x.r2.cloudflarestorage.com".into(), bucket: "clips".into(), ..Default::default() };
         assert_eq!(provider_name(&p), "Cloudflare R2 · clips");
+    }
+
+    #[test]
+    fn queued_jobs_behind_200_finished_ones_still_run() {
+        let db = std::env::temp_dir().join(format!("clipzero_uploads_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let p = Provider { id: "p".into(), enabled: true, ..Default::default() };
+        let w = Worker::open(&db, Settings { providers: vec![p], ..Default::default() }, &|_| {}).unwrap();
+        for i in 1..=300 {
+            let state = if i <= 100 { "queued" } else { "done" };
+            w.db.execute("INSERT INTO jobs (path, provider, state, created) VALUES (?1, 'p', ?2, 0)", params![format!("c{i}.mp4"), state]).unwrap();
+        }
+        assert_eq!(w.next_job().map(|j| j.id), Some(1));
+        drop(w);
+        std::fs::remove_file(db).unwrap();
     }
 }

@@ -202,7 +202,7 @@ export component StoragePage inherits ScrollView {
                 }
                 SettingRow {
                     label: "Keep the clips folder under";
-                    hint: "Past this size, the oldest clips go to the Recycle Bin. Starred clips and your newest clip are always kept.";
+                    hint: "Past this size, the oldest clips ClipZero saved go to the Recycle Bin. Starred clips, renamed clips, your newest clip and other videos are always kept.";
                     Dropdown {
                         y: (parent.height - self.height) / 2;
                         width: 160px;
@@ -214,7 +214,7 @@ export component StoragePage inherits ScrollView {
                 }
                 SettingRow {
                     label: "Remove clips older than";
-                    hint: "Applies to every video in the clips folder except starred clips. They go to the Recycle Bin, so they can be restored.";
+                    hint: "Applies to clips ClipZero saved, except starred and renamed ones. They go to the Recycle Bin, so they can be restored (only on a local drive; cleanup is off on network and removable drives).";
                     Dropdown {
                         y: (parent.height - self.height) / 2;
                         width: 160px;
