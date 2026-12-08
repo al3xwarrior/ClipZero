@@ -1421,10 +1421,14 @@ impl Ui {
         w.set_buffer_hint(format!("Kept in memory while a game runs: about {mb:.0} MB (at most 4 GB: longer custom lengths are shortened).").into());
         self.quality = format!("{} / {} FPS", s.height.map_or("Native".into(), |h| format!("{h}p")), s.fps);
 
-        // Games page: custom games first, then the built-in list.
+        // Games page: custom games first, then the built-in list, then games detected and recorded
+        // before (still installed), so those can be switched off too.
         let mut rows = Vec::new();
         self.game_rows.clear();
-        for (g, custom) in s.custom_games.iter().map(|g| (g.clone(), true)).chain(games::builtin().into_iter().map(|g| (g, false))) {
+        let detected = s.game_paths.iter().filter(|(_, p)| p.exists()).filter_map(|(name, p)| {
+            Some((Game { name: name.clone(), exe: p.file_name()?.to_string_lossy().into_owned(), title_contains: None }, false))
+        });
+        for (g, custom) in s.custom_games.iter().map(|g| (g.clone(), true)).chain(games::builtin().into_iter().map(|g| (g, false))).chain(detected) {
             if self.game_rows.iter().any(|(exe, _)| exe.eq_ignore_ascii_case(&g.exe)) {
                 continue; // a custom entry overrides the built-in one
             }

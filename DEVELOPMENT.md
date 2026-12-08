@@ -32,7 +32,7 @@ Update it in the same commit as the change it describes.
   - **Home** also has Pause/Resume recording.
 - **Clip library** (`src/library.rs`): a worker thread that indexes the clips folder (and its game subfolders) into SQLite (`%APPDATA%\ClipZero\library.db`). Only new or changed files (by size and mtime) have their MP4 header read; vanished files are dropped. It also renames clips and moves them to the Recycle Bin (`SHFileOperationW` + `FOF_ALLOWUNDO`). The folder is rescanned when the window opens, after each save, rename or delete, and when the clips folder changes.
 - **Thumbnails**: Windows' own thumbnails (`IShellItemImageFactory`, i.e. Explorer's thumbnail cache), fetched on a background thread.
-- **Game detection** (`src/games.rs`): a `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` hook resolves the foreground window's executable and matches it against `src/games.json` plus the user's `custom_games`, minus `excluded_games`. Optional window-title match covers generic executables such as `javaw.exe` for Minecraft. Tool windows and windows smaller than 320×240 are ignored.
+- **Game detection** (`src/games.rs`): a `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` hook resolves the foreground window's executable and matches it against the user's `custom_games` and `src/games.json`, then Windows' game list (`HKCU\System\GameConfigStore\Children`, Game Bar's undocumented store, filled from Microsoft's catalogue) and launcher install folders (`steamapps\common`, `Epic Games`, `EA Games`, `XboxGames`, …), minus `excluded_games` and launcher tools (`NOT_GAME_*` lists: Wallpaper Engine, SteamVR, Unreal Editor, crash handlers, launchers). Detected games are named from Steam's appmanifest or Epic's manifest, else the install folder, and keep the name they were first recorded under (`game_paths`). Optional window-title match covers generic executables such as `javaw.exe` for Minecraft. Tool windows and windows smaller than 320×240 are ignored.
 - **Game exit**: a thread-pool wait (`RegisterWaitForSingleObject`) on the game's process handle stops the session and frees the buffer. No polling.
 - **Recording session** (`src/session.rs`) per game. It captures the game window (or its monitor, if `capture: "monitor"`) at the monitor's resolution, optionally scaled to `height`. The window is letterboxed and resizes are followed. If the captured window closes and the same game has a new window in front (launcher or splash → game), recording follows it. After a video-pipeline failure, it restarts up to twice, then shows a notification.
 - **Replay buffer** (`src/replay.rs`): a bounded ring of compressed packets. It always starts on a keyframe and holds between `replay_seconds` and `replay_seconds` + one GOP (1 s). If an encoder ignores the GOP setting, a keyframe is forced after 2 s without one, and the ring is hard-capped at 2× `replay_seconds`, so memory stays bounded either way.
@@ -179,10 +179,13 @@ the monitor's size gives a stable output size when a game switches between a
 splash screen, windowed and fullscreen. `capture: "monitor"` is the fallback
 for titles WGC can't capture as a window.
 
-**ADR-10: Game list is a static JSON file in the repo, plus user entries.**
-There is no hosted game database (no backend), and the list is reviewable in
-pull requests. Detection never touches the game process beyond reading its
-executable path.
+**ADR-10: Games are found from Windows' game list and launcher folders, plus a small JSON list and user entries.**
+No list we keep could cover every small game. Windows' Game Bar list is maintained
+by Microsoft; launcher folders catch first launches and games Microsoft doesn't
+know, and work the same way on Linux and macOS later (`steamapps/common`). The
+JSON list keeps games outside launcher folders (Minecraft by window title, Roblox,
+Battle.net titles). There is no hosted game database (no backend). Detection never
+touches the game process beyond reading its executable path.
 
 **ADR-11: Slint 1.19 with the software renderer, under its royalty-free license.**
 Measured on the target machine with the same window: femtovg (OpenGL) added

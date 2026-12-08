@@ -60,8 +60,10 @@ The window has five pages:
   Lightweight 9.5 MB or a custom size), using the trim marks and the audio
   tracks that are on, and copies the file so Ctrl+V pastes it into Discord.
   Copies live in `%LOCALAPPDATA%\ClipZero\Shared`; the clip itself is never changed.
-- **Games**: the games ClipZero records. Turn any of them off, or *Add game…*
-  to pick any `.exe`.
+- **Games**: ClipZero records any game Windows recognises (Game Bar's list) or
+  that a launcher installed (Steam, Epic, EA, GOG, Ubisoft, Xbox, Riot, Rockstar,
+  Amazon, itch), plus a short built-in list and yours. Launcher tools such as
+  Wallpaper Engine are left out. Turn any game off, or *Add game…* to pick any `.exe`.
 - **Settings**: resolution, frame rate, clip length, bitrate, encoder, video
   format (H.264, or HEVC/AV1 when the PC can encode and play them: same quality
   in about 40% smaller files), capture mode, audio tracks and devices, game
