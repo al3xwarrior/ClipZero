@@ -35,6 +35,8 @@ jobs:
           # Optional: a Google OAuth client built into the release (see README).
           CLIPZERO_GOOGLE_CLIENT_ID: ${{ secrets.CLIPZERO_GOOGLE_CLIENT_ID }}
           CLIPZERO_GOOGLE_CLIENT_SECRET: ${{ secrets.CLIPZERO_GOOGLE_CLIENT_SECRET }}
+          # Aptabase app key for anonymous usage statistics (src/telemetry.rs); none = no statistics.
+          CLIPZERO_APTABASE_KEY: ${{ secrets.CLIPZERO_APTABASE_KEY }}
         run: |
           if (-not $env:CLIPZERO_UPDATE_KEY) { throw 'The CLIPZERO_UPDATE_KEY secret is missing.' }
           $notes = "release-notes/${{ github.ref_name }}.md"

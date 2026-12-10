@@ -438,6 +438,13 @@ unsafe fn create_app() -> windows::core::Result<()> {
         };
         app.add_tray_icon();
         app.apply_settings();
+        crate::telemetry::set_enabled(app.settings.telemetry);
+        crate::telemetry::track_start(&app.settings);
+        if app.settings.telemetry && !app.settings.telemetry_notice_shown && crate::telemetry::available() {
+            app.notify("Anonymous usage statistics", "ClipZero shares how it is used (no files, games or personal details). See exactly what, or turn it off, in Settings › About.", false);
+            app.settings.telemetry_notice_shown = true;
+            let _ = app.settings.save();
+        }
         app.cleanup_storage();
         log(format!("ClipZero {} started; settings: {}", env!("CARGO_PKG_VERSION"), Settings::path().display()));
         if let Some(e) = settings_error {
@@ -515,7 +522,7 @@ fn wide_copy(dst: &mut [u16], s: &str) {
     }
 }
 
-fn sanitize(name: &str) -> String {
+pub(crate) fn sanitize(name: &str) -> String {
     name.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect::<String>().trim().to_string()
 }
 
@@ -629,6 +636,7 @@ impl App {
         }
         let dir_changed = new.clips_dir != self.settings.clips_dir;
         let cleanup_changed = dir_changed || (new.cleanup_gb, new.cleanup_days) != (self.settings.cleanup_gb, self.settings.cleanup_days);
+        crate::telemetry::set_enabled(new.telemetry);
         if new.developer_mode != self.settings.developer_mode {
             crate::log::set_debug(new.developer_mode);
             log(format!("developer mode {}", if new.developer_mode { "on" } else { "off" }));
@@ -922,6 +930,7 @@ impl App {
             SessionEvent::Failed(e) => {
                 let (game, pid, hwnd) = (r.game.clone(), r.pid, HWND(r.hwnd as _));
                 log(format!("{}: recording failed: {e}", game.name));
+                crate::telemetry::track_error("recording", &e);
                 self.stop_recording("failure");
                 self.failures = if self.failures.0 == pid { (pid, self.failures.1 + 1) } else { (pid, 1) };
                 if self.failures.1 <= 2 && unsafe { IsWindow(Some(hwnd)).as_bool() } {
@@ -1003,18 +1012,22 @@ impl App {
         match result {
             Ok(path) => {
                 log(format!("saved screenshot {}", path.display()));
+                crate::telemetry::track("screenshot_saved", serde_json::json!({}));
                 if self.settings.save_sound {
                     chime();
                 }
                 let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 self.notify("Screenshot saved", &format!("{name}\nClick to show in folder."), false);
                 if let Some(ui) = &self.ui {
+                    ui.highlight(&path);
+                    ui.sync(); // screenshots are in the library too
                     ui.toast("Screenshot saved");
                 }
                 self.last_clip = Some(path); // what clicking the notification shows
             }
             Err(e) => {
                 log(format!("screenshot failed: {e}"));
+                crate::telemetry::track_error("screenshot", &e);
                 self.notify("Could not save screenshot", &e, true);
             }
         }
@@ -1024,6 +1037,7 @@ impl App {
         match result {
             Ok(c) => {
                 log(format!("saved {} ({:.1} s, {} bytes)", c.path.display(), c.seconds, c.bytes));
+                crate::telemetry::track("clip_saved", serde_json::json!({ "seconds": c.seconds.round() }));
                 let body = format!("{} · {:.0} s · {:.1} MB\nClick to show in folder.", c.game, c.seconds, c.bytes as f64 / 1048576.0);
                 if self.settings.auto_upload {
                     self.upload(&c.path);
@@ -1047,6 +1061,7 @@ impl App {
             }
             Err(e) => {
                 log(format!("saving clip failed: {e}"));
+                crate::telemetry::track_error("clip", &e);
                 self.notify("Could not save clip", &e, true);
             }
         }
@@ -1073,6 +1088,7 @@ impl App {
             }
             Update::Waiting(w) => self.upload_waiting = w,
             Update::Uploaded { path, provider } => {
+                crate::telemetry::track("clip_uploaded", serde_json::json!({}));
                 self.notify("Clip uploaded", &format!("{} → {provider}", name(&path)), false);
                 if let Some(ui) = &self.ui {
                     ui.toast(&format!("Uploaded {} to {provider}", name(&path)));
@@ -1212,6 +1228,9 @@ impl App {
                     ui.show_uploads(&self.settings, &self.jobs, &self.usage, self.upload_waiting);
                     self.ui = Some(ui);
                     self.show_update();
+                    // Once per run, when the window first opens: clips in other clipping apps to move over?
+                    static IMPORT_CHECK: std::sync::Once = std::sync::Once::new();
+                    IMPORT_CHECK.call_once(|| crate::ui::look_for_imports(&self.settings, false));
                 }
                 Err(e) => return log(format!("cannot open window: {e}")),
             }

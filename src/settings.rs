@@ -132,6 +132,12 @@ pub struct Settings {
     pub cleanup_days: u32,
     /// Developer mode: more detail in the log (detection, recording settings, playback).
     pub developer_mode: bool,
+    /// Other clipping apps whose clips the user doesn't want moved over (not asked about again).
+    pub import_never: Vec<String>,
+    /// Send anonymous usage statistics (see `telemetry.rs`; opt out in Settings › About).
+    pub telemetry: bool,
+    /// The one-time notice that statistics are shared was shown.
+    pub telemetry_notice_shown: bool,
 }
 
 impl Default for Settings {
@@ -178,11 +184,14 @@ impl Default for Settings {
             cleanup_gb: 0,
             cleanup_days: 0,
             developer_mode: false,
+            import_never: Vec::new(),
+            telemetry: true,
+            telemetry_notice_shown: false,
         }
     }
 }
 
-fn videos_dir() -> PathBuf {
+pub(crate) fn videos_dir() -> PathBuf {
     unsafe {
         if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) {
             let s = p.to_string().unwrap_or_default();

@@ -23,15 +23,12 @@ A release is a Git tag. GitHub Actions builds it and publishes a GitHub release 
    - If the key is **lost**, installed copies can no longer be updated automatically: a new key
      means users must download a new version by hand once.
    - If the key **leaks**, someone could sign a malicious update. Treat it like a password.
-4. **Serve `update.json` from the website.** ClipZero asks `https://clipzero.app/update.json`.
-   The simplest setup is a redirect on the site to
-   `https://github.com/al3xwarrior/ClipZero/releases/latest/download/update.json`.
-   - With a static site in Coolify, add the redirect in the site's configuration. With Caddy or nginx in
-     front of it, use a 302 rule for `/update.json`.
-   - You can instead copy `update.json` into the site's public files for each release. Then you decide
-     exactly when users are offered it.
-   - Until the URL answers, update checks fail quietly; they are logged, and nothing is shown to the user.
-5. *(Optional)* Secrets `CLIPZERO_GOOGLE_CLIENT_ID` / `CLIPZERO_GOOGLE_CLIENT_SECRET` build a Google
+4. **Nothing to host for updates.** ClipZero reads
+   `https://github.com/al3xwarrior/ClipZero/releases/latest/download/update.json` (`MANIFEST_URL` in
+   `src/update.rs`), which every release publishes. Pre-releases aren't "latest", so they aren't offered.
+5. **Usage statistics:** add the Aptabase app key as the secret `CLIPZERO_APTABASE_KEY`. Without it,
+   releases send no statistics (see `src/telemetry.rs`).
+6. *(Optional)* Secrets `CLIPZERO_GOOGLE_CLIENT_ID` / `CLIPZERO_GOOGLE_CLIENT_SECRET` build a Google
    OAuth client into releases, so users can sign in to Google Drive without creating their own.
 
 ## Each release

@@ -11,6 +11,8 @@ export struct ClipData {
     // Just saved: glows for a few seconds.
     fresh: bool,
     duration: string,
+    // A screenshot (.png): shown, copied and renamed like a clip, without player, compression or upload.
+    image: bool,
     thumb: image,
     // The game's icon, or its first letter when there is none.
     icon: image,
@@ -121,7 +123,7 @@ export component ClipCard inherits Rectangle {
     animate background, border-color { duration: Theme.fast; }
     animate drop-shadow-blur, drop-shadow-color { duration: Theme.slow * 3; }
     accessible-role: button;
-    accessible-label: data.title + ", " + data.duration + ", " + root.subtitle + (data.favorite ? ", starred" : "") + (data.selected ? ", selected" : "");
+    accessible-label: data.title + ", " + (data.image ? "screenshot" : data.duration) + ", " + root.subtitle + (data.favorite ? ", starred" : "") + (data.selected ? ", selected" : "");
     accessible-action-default => { ClipActions.play(data.path); }
     touch := TouchArea {
         mouse-cursor: pointer;
@@ -188,16 +190,21 @@ export component ClipCard inherits Rectangle {
             border-radius: 14px;
             background: touch.has-hover ? Theme.accent : #000000a0;
             animate background { duration: Theme.fast; }
-            Icon { d: Icons.play-solid; width: 14px; height: 14px; color: touch.has-hover ? Theme.on-accent : white; }
+            Icon { d: root.data.image ? Icons.open : Icons.play-solid; width: 14px; height: 14px; color: touch.has-hover ? Theme.on-accent : white; }
         }
         Rectangle {
             x: parent.width - self.width - 10px;
             y: parent.height - 34px;
-            width: duration.preferred-width + 12px;
+            width: badge.preferred-width + 12px;
             height: 22px;
             border-radius: 5px;
             background: #000000b0;
-            duration := Text { text: root.data.duration; color: white; font-size: 12px; font-weight: 700; }
+            badge := HorizontalLayout {
+                spacing: 5px;
+                alignment: center;
+                if root.data.image: Icon { y: (parent.height - self.height) / 2; d: Icons.camera; width: 12px; height: 12px; color: white; }
+                Text { text: root.data.image ? "Screenshot" : root.data.duration; color: white; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+            }
         }
         // Check mark (select) and star, shown on hover or when set.
         check := TouchArea {
@@ -299,12 +306,12 @@ export component ClipCard inherits Rectangle {
         PopupPanel {
             VerticalLayout {
                 padding: 4px;
-                MenuItem { text: "Play"; icon: Icons.play; clicked => { ClipActions.play(root.data.path); menu.close(); } }
-                MenuItem { text: "Open in default player"; icon: Icons.open; clicked => { ClipActions.open(root.data.path); menu.close(); } }
-                MenuItem { text: "Compress & Share"; icon: Icons.share; clicked => { ClipActions.share(root.data.path); menu.close(); } }
+                MenuItem { text: root.data.image ? "View" : "Play"; icon: root.data.image ? Icons.open : Icons.play; clicked => { ClipActions.play(root.data.path); menu.close(); } }
+                MenuItem { text: root.data.image ? "Open in default viewer" : "Open in default player"; icon: Icons.open; clicked => { ClipActions.open(root.data.path); menu.close(); } }
+                if !root.data.image: MenuItem { text: "Compress & Share"; icon: Icons.share; clicked => { ClipActions.share(root.data.path); menu.close(); } }
                 MenuItem { text: root.data.favorite ? "Remove star" : "Star"; icon: Icons.star; clicked => { ClipActions.toggle-favorite(root.data.path); menu.close(); } }
-                MenuItem { text: "Copy clip"; icon: Icons.file; clicked => { ClipActions.copy(root.data.path); menu.close(); } }
-                MenuItem { text: "Upload"; icon: Icons.upload; clicked => { ClipActions.upload(root.data.path); menu.close(); } }
+                MenuItem { text: root.data.image ? "Copy screenshot" : "Copy clip"; icon: Icons.file; clicked => { ClipActions.copy(root.data.path); menu.close(); } }
+                if !root.data.image: MenuItem { text: "Upload"; icon: Icons.upload; clicked => { ClipActions.upload(root.data.path); menu.close(); } }
                 MenuItem { text: "Open file location"; icon: Icons.folder; clicked => { ClipActions.show-in-folder(root.data.path); menu.close(); } }
                 MenuItem { text: "Rename…"; icon: Icons.pencil; clicked => { menu.close(); ClipActions.renaming = root.data.path; } }
                 MenuItem { text: "Move to Recycle Bin"; icon: Icons.trash; danger: true; clicked => { ClipActions.delete(root.data.path); menu.close(); } }

@@ -172,8 +172,8 @@ pub fn cleanup(db: &Path, dir: &Path, max_bytes: u64, max_age: i64) -> Result<Ve
     // Without the favorites list nothing is removed: a starred clip must never go.
     let favorites = Index::open(db)?.favorites()?;
     let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    // Only clips ClipZero saved: the folder may hold the user's own videos too.
-    let clips = find_clips(dir).into_iter().filter(|c| saved_by_clipzero(&c.path)).collect();
+    // Only clips ClipZero saved: the folder may hold the user's own videos too. Screenshots stay.
+    let clips = find_clips(dir).into_iter().filter(|c| saved_by_clipzero(&c.path) && !is_image(&c.path)).collect();
     let mut removed = Vec::new();
     for p in cleanup_plan(clips, &favorites, max_bytes, max_age, now) {
         match recycle(&p) {
@@ -209,7 +209,12 @@ struct FoundFile {
     size: u64,
 }
 
-/// `.mp4` files in `dir` and one level of subfolders (ClipZero saves to `<dir>\<Game>\`).
+/// True for screenshots (`.png`), which the library shows next to the clips.
+pub fn is_image(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x.eq_ignore_ascii_case("png"))
+}
+
+/// `.mp4` clips and `.png` screenshots in `dir` and one level of subfolders (ClipZero saves to `<dir>\<Game>\`).
 fn find_clips(dir: &Path) -> Vec<FoundFile> {
     let mut out = Vec::new();
     let mut dirs = vec![(dir.to_path_buf(), 0)];
@@ -222,7 +227,7 @@ fn find_clips(dir: &Path) -> Vec<FoundFile> {
                 if depth == 0 {
                     dirs.push((path, 1));
                 }
-            } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")) {
+            } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")) || is_image(&path) {
                 let secs = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
                 let modified = secs(meta.modified());
                 let created = secs(meta.created()).min(modified.max(1));
@@ -237,20 +242,26 @@ fn find_clips(dir: &Path) -> Vec<FoundFile> {
 /// used: clips from before the muxer fix have a movie header a few percent short.
 fn probe(path: &Path) -> Option<(f64, u32, u32)> {
     let file = File::open(path).ok()?;
+    if is_image(path) {
+        // A screenshot: its size from the PNG header, no length.
+        let info = png::Decoder::new(BufReader::new(file)).read_info().ok()?.info().clone();
+        return Some((0.0, info.width, info.height));
+    }
     let size = file.metadata().ok()?.len();
     let mp4 = mp4::Mp4Reader::read_header(BufReader::new(file), size).ok()?;
     let video = mp4.tracks().values().find(|t| t.track_type().ok() == Some(mp4::TrackType::Video))?;
     Some((video.duration().as_secs_f64(), video.width() as u32, video.height() as u32))
 }
 
-/// Renames a clip within its folder. `name` is the new file name without extension.
+/// Renames a clip or screenshot within its folder. `name` is the new file name without extension.
 pub fn rename(path: &Path, name: &str) -> Result<PathBuf, String> {
     let name: String = name.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
     let name = name.trim().trim_end_matches('.');
     if name.is_empty() {
         return Err("The name cannot be empty.".into());
     }
-    let new = path.with_file_name(format!("{name}.mp4"));
+    let ext = path.extension().map_or("mp4".into(), |x| x.to_string_lossy());
+    let new = path.with_file_name(format!("{name}.{ext}"));
     if new == path {
         return Ok(new);
     }
@@ -517,5 +528,25 @@ mod tests {
         assert!(!saved_by_clipzero(Path::new(r"C:\v\holiday 2026-12-03.mp4")));
         assert!(on_fixed_drive(&std::env::temp_dir()));
         assert!(!on_fixed_drive(Path::new(r"\\no-such-server\share\clips")));
+    }
+
+    #[test]
+    fn screenshots_are_listed_renamed_and_never_cleaned_up() {
+        let dir = std::env::temp_dir().join(format!("clipzero_shots_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Game")).unwrap();
+        let shot = dir.join(r"Game\Game 2026-12-03 12-00-00.png");
+        let mut enc = png::Encoder::new(File::create(&shot).unwrap(), 3, 2);
+        enc.set_color(png::ColorType::Rgb);
+        enc.write_header().unwrap().write_image_data(&[0; 18]).unwrap();
+
+        let db = dir.join("library.db");
+        let clips = Index::open(&db).unwrap().sync(&dir).unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!((clips[0].duration, clips[0].width, clips[0].height, clips[0].game.as_str()), (0.0, 3, 2, "Game"));
+        // Cleanup never removes screenshots, even past every limit.
+        assert!(cleanup(&db, &dir, 1, 1).unwrap().is_empty());
+        assert_eq!(rename(&shot, "nice view").unwrap().file_name().unwrap(), "nice view.png");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

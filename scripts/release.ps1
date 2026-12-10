@@ -25,7 +25,10 @@ function Invoke-Checked([string]$exe, [string[]]$arguments) {
 }
 
 if (-not $SkipTests) { Invoke-Checked cargo @('test', '--release', '--quiet') }
+if (-not $env:CLIPZERO_APTABASE_KEY) { 'CLIPZERO_APTABASE_KEY is not set: this build sends no usage statistics.' }
 Invoke-Checked cargo @('build', '--release', '--bin', 'clipzero')
+# After the build, so every crate's source (and its license file) has been downloaded.
+& (Join-Path $PSScriptRoot 'third-party-licenses.ps1')
 
 $dist = Join-Path $root 'dist'
 Remove-Item -Recurse -Force $dist -ErrorAction SilentlyContinue
@@ -43,7 +46,7 @@ $setup = Join-Path $dist "ClipZero-Setup-$version.exe"
 
 # Portable copy: no installer, no auto-install of updates (ClipZero opens the release page instead).
 $portable = Join-Path $dist "ClipZero-$version-portable.zip"
-Compress-Archive -Path 'target\release\clipzero.exe', 'LICENSE', 'README.md' -DestinationPath $portable
+Compress-Archive -Path 'target\release\clipzero.exe', 'LICENSE', 'THIRD_PARTY_LICENSES.txt', 'README.md' -DestinationPath $portable
 
 $notesText = if ($Notes -and (Test-Path $Notes)) { $Notes } else { $null }
 if ($env:CLIPZERO_UPDATE_KEY) {

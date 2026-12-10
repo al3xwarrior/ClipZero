@@ -58,7 +58,8 @@ use crate::{
     app::{with_app, with_ui},
     audio, encoder,
     games::{self, Game},
-    library::{ClipInfo, Command, Library, Update},
+    import,
+    library::{self, ClipInfo, Command, Library, Update},
     log,
     settings::{CaptureMode, Settings, app_dir},
 };
@@ -117,6 +118,9 @@ pub struct Ui {
     process_paths: Vec<PathBuf>,
     process_windows: Vec<isize>,
     processes: Rc<VecModel<ProcessRow>>,
+    /// Clips found in other clipping apps, one entry per app, as the import dialog lists them.
+    imports: Vec<import::Found>,
+    import_rows: Rc<VecModel<ImportRow>>,
     /// Ctrl +/-: the zoom, on top of the monitor's scale.
     zoom: f32,
     /// Stops the running microphone test.
@@ -154,6 +158,17 @@ impl Drop for Ui {
 
 /// Adds a game by its executable (from "Add game") and says so. With `record`, one of its
 /// windows, it is recorded at once instead of the current game (the Home page's recording pill).
+/// Looks for other clipping apps' clips on a worker thread and offers to move them over.
+/// `asked`: from Settings, so it also lists apps the user said not to ask about, and says when there are none.
+pub fn look_for_imports(settings: &Settings, asked: bool) {
+    let dir = settings.clips_dir.clone();
+    let never = if asked { Vec::new() } else { settings.import_never.clone() };
+    std::thread::spawn(move || {
+        let found: Vec<_> = import::find(&dir).into_iter().filter(|f| !never.contains(&f.app)).collect();
+        let _ = slint::invoke_from_event_loop(move || with_ui(move |ui| ui.show_imports(found, asked, false)));
+    });
+}
+
 fn add_custom_game(path: PathBuf, record: Option<isize>) {
     let Some(exe) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
     let name = file_description(&path).unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
@@ -189,6 +204,7 @@ impl Ui {
         window.set_games(ModelRc::from(games_model.clone()));
 
         window.on_quick_clip(|| with_app(|a| a.save_clip()));
+        window.on_screenshot(|| with_app(|a| a.save_screenshot()));
         window.on_pause_toggled(|| with_app(|a| a.toggle_pause()));
         window.on_columns_changed(|n| with_ui(move |ui| ui.set_columns(n.max(1) as usize)));
         window.on_filter_changed(|| with_ui(|ui| ui.refresh_library()));
@@ -235,7 +251,56 @@ impl Ui {
         let weak = window.as_weak();
         window.on_browse_exe(move || {
             let owner = weak.upgrade().and_then(|w| hwnd(&w)).map_or(0, |h| h.0 as isize);
-            pick_path(owner, false, |path| add_custom_game(path, None));
+            pick_path(owner, false, "Choose the game's .exe", |path| add_custom_game(path, None));
+        });
+        window.on_show_telemetry(|| {
+            with_app(|a| {
+                let text = crate::telemetry::preview(&a.settings);
+                if let Some(ui) = &a.ui {
+                    ui.window.set_telemetry_preview(text.into());
+                    ui.window.set_telemetry_dialog(true);
+                }
+            })
+        });
+        window.on_look_for_imports(|| with_app(|a| crate::ui::look_for_imports(&a.settings, true)));
+        window.on_import_toggled(|i, on| {
+            with_ui(move |ui| {
+                if let Some(mut row) = ui.import_rows.row_data(i as usize) {
+                    row.on = on;
+                    ui.import_rows.set_row_data(i as usize, row);
+                }
+                ui.window.set_import_any(ui.import_rows.iter().any(|r| r.on));
+            })
+        });
+        window.on_import_confirm(|copy| {
+            with_app(move |a| {
+                let Some(ui) = &mut a.ui else { return };
+                let rows: Vec<ImportRow> = ui.import_rows.iter().collect();
+                let clips: Vec<_> = std::mem::take(&mut ui.imports).into_iter().zip(rows).filter(|(_, r)| r.on).flat_map(|(f, _)| f.clips).collect();
+                let total = clips.len();
+                let verb = if copy { ("Copying", "Copied", "copied") } else { ("Moving", "Moved", "moved") };
+                ui.toast(&format!("{} {total} clips into ClipZero…", verb.0));
+                let dir = a.settings.clips_dir.clone();
+                std::thread::spawn(move || {
+                    let moved = import::move_clips(&clips, &dir, copy);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_ui(move |ui| {
+                            ui.sync();
+                            ui.toast(&if moved == total {
+                                format!("{} {moved} clips into ClipZero.", verb.1)
+                            } else {
+                                format!("{} {moved} of {total} clips. The rest are in use or couldn't be {}, so they stayed where they were.", verb.1, verb.2)
+                            });
+                        })
+                    });
+                });
+            })
+        });
+        window.on_import_never(|| {
+            with_app(|a| {
+                let apps: Vec<String> = a.ui.as_mut().map(|ui| std::mem::take(&mut ui.imports).into_iter().map(|f| f.app).collect()).unwrap_or_default();
+                a.update_settings(|s| s.import_never.extend(apps));
+            })
         });
         window.on_toast_action_clicked(|| with_ui(|ui| ui.undo_delete()));
         window.on_zoom(|step| {
@@ -257,7 +322,25 @@ impl Ui {
         let weak = window.as_weak();
         window.on_change_folder(move || {
             let owner = weak.upgrade().and_then(|w| hwnd(&w)).map_or(0, |h| h.0 as isize);
-            pick_path(owner, true, |dir| with_app(move |a| a.update_settings(|s| s.clips_dir = dir)));
+            pick_path(owner, true, "Choose the clips folder", |dir| with_app(move |a| a.update_settings(|s| s.clips_dir = dir)));
+        });
+        let weak = window.as_weak();
+        window.on_import_folder(move || {
+            let owner = weak.upgrade().and_then(|w| hwnd(&w)).map_or(0, |h| h.0 as isize);
+            pick_path(owner, true, "Choose a folder with clips to move into ClipZero", |dir| {
+                with_app(move |a| {
+                    let ours = a.settings.clips_dir.clone();
+                    std::thread::spawn(move || {
+                        let found = import::find_in(&dir, &ours);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            with_ui(move |ui| match found {
+                                Some(f) => ui.show_imports(vec![f], true, true),
+                                None => ui.toast("No clips (.mp4) were found in that folder."),
+                            })
+                        });
+                    });
+                })
+            });
         });
         window.on_open_folder(|| with_app(|a| a.open_clips_folder()));
         window.on_open_logs(|| crate::app::open_in_explorer(&app_dir(), false));
@@ -541,6 +624,8 @@ impl Ui {
             process_paths: Vec::new(),
             process_windows: Vec::new(),
             processes: Rc::new(VecModel::default()),
+            imports: Vec::new(),
+            import_rows: Rc::new(VecModel::default()),
             zoom: settings.zoom,
             mic_test_stop: None,
             now_timer: Timer::default(),
@@ -555,6 +640,7 @@ impl Ui {
             }
         });
         ui.window.set_processes(ModelRc::from(ui.processes.clone()));
+        ui.window.set_imports(ModelRc::from(ui.import_rows.clone()));
         ui.load_settings(settings);
         ui.sync();
         Ok(ui)
@@ -670,7 +756,11 @@ impl Ui {
     fn copy_clips(&self, paths: &[PathBuf]) {
         let Some(owner) = hwnd(&self.window) else { return };
         let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-        match share::copy_files(owner, &refs) {
+        let result = share::copy_files(owner, &refs);
+        if result.is_ok() {
+            crate::telemetry::track("clip_copied", serde_json::json!({ "clips": paths.len() }));
+        }
+        match result {
             Ok(()) if paths.len() == 1 => self.toast("Clip copied. Paste it anywhere with Ctrl+V."),
             Ok(()) => self.toast(&format!("{} clips copied. Paste them anywhere with Ctrl+V.", paths.len())),
             Err(e) => self.toast(&format!("Could not copy: {}", e.message())),
@@ -728,7 +818,8 @@ impl Ui {
             return; // left a card after already entering the next one
         }
         p.flip.stop();
-        p.path = on.then_some(path);
+        // Screenshots have no frames to flip through.
+        p.path = on.then_some(path).filter(|p| !library::is_image(p));
         if on {
             p.delay.start(TimerMode::SingleShot, Duration::from_millis(350), || with_ui(|ui| ui.start_preview()));
         } else {
@@ -846,6 +937,30 @@ impl Ui {
         let next = current.map_or(0, |i| (i as isize + by).clamp(0, view.len() as isize - 1) as usize);
         self.anchor = Some(view[next].clone());
         self.set_selection([view[next].clone()].into());
+    }
+
+    /// The import dialog for clips found in other apps (see [`look_for_imports`]).
+    fn show_imports(&mut self, found: Vec<import::Found>, asked: bool, folder: bool) {
+        if found.is_empty() {
+            if asked {
+                self.toast("No clips from other apps were found.");
+            }
+            return;
+        }
+        let rows: Vec<ImportRow> = found
+            .iter()
+            .map(|f| {
+                let games = f.clips.iter().map(|(_, g)| g.to_lowercase()).collect::<std::collections::HashSet<_>>().len();
+                let n = f.clips.len();
+                let detail = format!("{n} clip{} · {} · {games} game{}", if n == 1 { "" } else { "s" }, size(f.bytes), if games == 1 { "" } else { "s" });
+                ImportRow { app: f.app.as_str().into(), detail: detail.into(), on: true }
+            })
+            .collect();
+        self.imports = found;
+        self.import_rows.set_vec(rows);
+        self.window.set_import_any(true);
+        self.window.set_import_folder_chosen(folder);
+        self.window.set_import_dialog(true);
     }
 
     /// Lists running programs for "Add game", or (`switch`) to record one instead of the current game.
@@ -983,8 +1098,17 @@ impl Ui {
         }
         let info = self.all.iter().find(|c| c.path == path);
         let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let image = library::is_image(&path);
         let mut details = vec![];
         match info {
+            Some(c) if image => {
+                w.set_player_title(title(c).into());
+                w.set_player_subtitle(format!("Screenshot · {} · {}", local_date(c.created), size(c.size)).into());
+                details.push(("Game", game_label(&c.game).to_string()));
+                details.push(("Taken", format!("{}, {}", local_date(c.created), local_time(c.created))));
+                details.push(("Resolution", format!("{} × {}", c.width, c.height)));
+                details.push(("Size", size(c.size)));
+            }
             Some(c) => {
                 w.set_player_title(title(c).into());
                 w.set_player_subtitle(format!("{} · {} · {}", local_date(c.created), clock(c.duration.round() as u64), size(c.size)).into());
@@ -1013,11 +1137,21 @@ impl Ui {
         w.set_player_saving(false);
         w.set_trim_start(-1.0);
         w.set_trim_end(-1.0);
+        w.set_player_image(image);
         w.set_page(PAGE_PLAYER);
 
         self.player_gen += 1;
         let gen_ = self.player_gen;
         self.player = None; // stops the previous clip
+        if image {
+            w.set_player_playing(false);
+            match Image::load_from_path(&path) {
+                Ok(img) => w.set_player_frame(img),
+                Err(_) => w.set_player_error("the file can't be read".into()),
+            }
+            self.player_path = path;
+            return;
+        }
         self.player = Some(Player::open(path.clone(), move |e| {
             let _ = slint::invoke_from_event_loop(move || with_ui(move |ui| ui.on_player(gen_, e)));
         }));
@@ -1257,15 +1391,18 @@ impl Ui {
         let total: u64 = self.all.iter().map(|c| c.size).sum();
         let secs: f64 = self.all.iter().map(|c| c.duration).sum();
         let minutes = (secs / 60.0).round() as u64;
+        let shots = self.all.iter().filter(|c| library::is_image(&c.path)).count();
+        let clips = self.all.len() - shots;
         self.window.set_stats(Stats {
-            clips: self.all.len().to_string().into(),
+            clips: clips.to_string().into(),
             storage: size(total).into(),
             duration: if minutes >= 60 { format!("{} h {} min", minutes / 60, minutes % 60) } else { format!("{minutes} min") }.into(),
             quality: self.quality.clone().into(),
         });
 
         // Storage page.
-        self.window.set_clips_size(format!("{} in {} clips", size(total), self.all.len()).into());
+        let shots = if shots > 0 { format!(" and {shots} screenshot{}", if shots == 1 { "" } else { "s" }) } else { String::new() };
+        self.window.set_clips_size(format!("{} in {clips} clips{shots}", size(total)).into());
         let (drive_total, free) = disk_space(&self.clips_dir);
         if drive_total > 0 {
             let drive = self.clips_dir.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
@@ -1403,6 +1540,7 @@ impl Ui {
             delete_after_upload: s.delete_after_upload,
             upload_metered: s.upload_on_metered,
             check_updates: s.check_updates,
+            telemetry: s.telemetry,
             developer_mode: s.developer_mode,
             light: s.light_mode,
             accent: s.accent as i32,
@@ -1489,6 +1627,7 @@ impl Ui {
             delete_after_upload: u.delete_after_upload,
             upload_on_metered: u.upload_metered,
             check_updates: u.check_updates,
+            telemetry: u.telemetry,
             developer_mode: u.developer_mode,
             light_mode: u.light,
             accent: u.accent.max(0) as u32,
@@ -1738,6 +1877,7 @@ fn card(c: &ClipInfo, thumbs: &ThumbCache, selected: bool, fresh: bool) -> ClipD
         date: local_date(c.created).into(),
         size: size(c.size).into(),
         duration: clock(c.duration.round() as u64).into(),
+        image: library::is_image(&c.path),
         thumb: thumbs.get(&c.path),
         icon: thumbs.game_icon(&c.game),
         initial: initial(game_label(&c.game)).into(),
@@ -2010,6 +2150,9 @@ impl crate::app::App {
             }
             share::Event::Done { id, auto, request, result } => {
                 let action = self.share_actions.remove(&id);
+                if result.is_ok() {
+                    crate::telemetry::track("clip_compressed", serde_json::json!({ "auto": if auto { "yes" } else { "no" } }));
+                }
                 if auto {
                     if let Ok(out) = &result {
                         log::log(format!("prepared {} for sharing: {} bytes", request.src.display(), out.bytes));
@@ -2318,18 +2461,18 @@ fn file_description(exe: &Path) -> Option<String> {
 
 /// Shows a file (".exe") or folder picker on its own thread, so the window keeps
 /// running; `done` runs on the UI thread with the chosen path.
-fn pick_path(owner: isize, folder: bool, done: impl FnOnce(PathBuf) + Send + 'static) {
+fn pick_path(owner: isize, folder: bool, title: &str, done: impl FnOnce(PathBuf) + Send + 'static) {
+    let title = HSTRING::from(title);
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let result = (|| -> windows::core::Result<PathBuf> {
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             if folder {
                 dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS)?;
-                dialog.SetTitle(w!("Choose the clips folder"))?;
             } else {
                 dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Programs"), pszSpec: w!("*.exe") }])?;
-                dialog.SetTitle(w!("Choose the game's .exe"))?;
             }
+            dialog.SetTitle(&title)?;
             dialog.Show(Some(HWND(owner as _)))?;
             let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
             let path = name.to_string();

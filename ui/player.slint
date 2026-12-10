@@ -223,6 +223,8 @@ export component PlayerPage inherits FocusScope {
     in property <[PlayerTrack]> tracks;
     in property <[Detail]> details;
     in property <string> error;
+    // A screenshot: shown full size with its details, without playback, trimming or compression.
+    in property <bool> image;
     in property <bool> saving;
     in-out property <float> trim-start: -1;
     in-out property <float> trim-end: -1;
@@ -279,6 +281,7 @@ export component PlayerPage inherits FocusScope {
     }
 
     key-pressed(e) => {
+        if (image && e.text != Key.Escape && e.text != "f" && e.text != "F") { return reject; }
         if (e.text == " ") { root.toggle(); return accept; }
         if (e.text == Key.LeftArrow) { root.seek(max(0, position - 5)); return accept; }
         if (e.text == Key.RightArrow) { root.seek(min(span, position + 5)); return accept; }
@@ -309,7 +312,7 @@ export component PlayerPage inherits FocusScope {
                 y: (parent.height - self.height) / 2;
                 icon: Icons.back;
                 label: "Back";
-                tooltip: "Back to your clips (Esc)";
+                tooltip: root.image ? "Back to your clips and screenshots (Esc)" : "Back to your clips (Esc)";
                 clicked => { root.close(); }
             }
             VerticalLayout {
@@ -322,7 +325,7 @@ export component PlayerPage inherits FocusScope {
                 y: (parent.height - self.height) / 2;
                 icon: Icons.more;
                 label: "More actions";
-                tooltip: "More actions (or right-click the video)";
+                tooltip: root.image ? "More actions (or right-click the screenshot)" : "More actions (or right-click the video)";
                 clicked => { root.menu-x = self.absolute-position.x - root.absolute-position.x + self.width - 220px; root.menu-y = self.absolute-position.y - root.absolute-position.y + self.height + 4px; menu.show(); }
             }
         }
@@ -354,7 +357,7 @@ export component PlayerPage inherits FocusScope {
                                 width: parent.width - 40px;
                             }
                             video-touch := TouchArea {
-                                clicked => { root.focus(); root.toggle(); }
+                                clicked => { root.focus(); if (!root.image) { root.toggle(); } }
                                 double-clicked => { root.theater = !root.theater; }
                                 pointer-event(e) => {
                                     if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up && !root.theater) {
@@ -369,15 +372,15 @@ export component PlayerPage inherits FocusScope {
                                 height: 60px;
                                 border-radius: 30px;
                                 background: video-touch.has-hover ? Theme.accent : #000000a0;
-                                opacity: !root.playing && root.error == "" ? 1 : 0;
-                                transform-scale: !root.playing && root.error == "" ? 100% : 70%;
+                                opacity: !root.playing && root.error == "" && !root.image ? 1 : 0;
+                                transform-scale: !root.playing && root.error == "" && !root.image ? 100% : 70%;
                                 animate opacity, transform-scale { duration: Theme.fast; easing: ease-out; }
                                 animate background { duration: Theme.fast; }
                                 // Centered on the box: the triangle's own shape already sits optically right.
                                 Icon { d: Icons.play-solid; width: 28px; height: 28px; color: video-touch.has-hover ? Theme.on-accent : #ffffff; }
                             }
                         }
-                        VerticalLayout {
+                        if !root.image: VerticalLayout {
                             padding-left: 12px;
                             padding-right: 12px;
                             padding-top: 8px;
@@ -465,7 +468,7 @@ export component PlayerPage inherits FocusScope {
                         }
                     }
                 }
-                if !root.theater: TrimStrip {
+                if !root.theater && !root.image: TrimStrip {
                     frames: root.strip;
                     span: root.span;
                     lo: root.lo;
@@ -475,13 +478,13 @@ export component PlayerPage inherits FocusScope {
                     set-end(t) => { root.focus(); root.set-end(t); }
                     seek(t) => { root.focus(); root.seek(t); }
                 }
-                if !root.theater: HorizontalLayout {
+                if !root.theater && !root.image: HorizontalLayout {
                     spacing: 14px;
                     TimeField { label: "Start"; value: root.lo; step(d) => { root.set-start(root.lo + d); } }
                     TimeField { label: "Length"; value: root.hi - root.lo; step(d) => { root.set-end(root.hi + d); } }
                     TimeField { label: "End"; value: root.hi; step(d) => { root.set-end(root.hi + d); } }
                 }
-                if !root.theater && root.tracks.length > 0: HorizontalLayout {
+                if !root.theater && !root.image && root.tracks.length > 0: HorizontalLayout {
                     spacing: 12px;
                     for t[i] in root.tracks: Card {
                         height: 50px;
@@ -501,7 +504,35 @@ export component PlayerPage inherits FocusScope {
                         }
                     }
                 }
-                if !root.theater: HorizontalLayout {
+                if !root.theater && root.image: HorizontalLayout {
+                    spacing: 12px;
+                    Button {
+                        horizontal-stretch: 1;
+                        height: 40px;
+                        icon: Icons.file;
+                        text: "Copy";
+                        tooltip: "Copy the screenshot, to paste it into Discord or a chat with Ctrl+V";
+                        primary: true;
+                        clicked => { root.copy(); }
+                    }
+                    Button {
+                        horizontal-stretch: 1;
+                        height: 40px;
+                        icon: Icons.open;
+                        text: "Full Screen";
+                        tooltip: "Show the screenshot full screen (F)";
+                        clicked => { root.theater = true; root.focus(); }
+                    }
+                    Button {
+                        horizontal-stretch: 1;
+                        height: 40px;
+                        icon: Icons.folder;
+                        text: "Show in Folder";
+                        tooltip: "Open the folder with this screenshot in Explorer";
+                        clicked => { root.show-in-folder(); }
+                    }
+                }
+                if !root.theater && !root.image: HorizontalLayout {
                     spacing: 12px;
                     Button {
                         horizontal-stretch: 1;
@@ -553,7 +584,7 @@ export component PlayerPage inherits FocusScope {
                         Text { text: d.value; color: Theme.text; font-size: 13.5px; font-weight: 600; overflow: elide; }
                     }
                     Rectangle { vertical-stretch: 1; }
-                    Text {
+                    if !root.image: Text {
                         text: "Drag the handles (or press I and O) to choose the part to keep. Trimming copies it without re-encoding, from the keyframe at or before the start (at most 1 s earlier). Trim & Save moves the original to the Recycle Bin.";
                         color: Theme.faint;
                         font-size: 11.5px;
@@ -571,9 +602,9 @@ export component PlayerPage inherits FocusScope {
         PopupPanel {
             VerticalLayout {
                 padding: 4px;
-                MenuItem { text: "Compress & Share"; icon: Icons.share; clicked => { root.share(); menu.close(); } }
-                MenuItem { text: "Copy clip"; icon: Icons.file; clicked => { root.copy(); menu.close(); } }
-                MenuItem { text: "Open in default player"; icon: Icons.open; clicked => { root.open-external(); menu.close(); } }
+                if !root.image: MenuItem { text: "Compress & Share"; icon: Icons.share; clicked => { root.share(); menu.close(); } }
+                MenuItem { text: root.image ? "Copy screenshot" : "Copy clip"; icon: Icons.file; clicked => { root.copy(); menu.close(); } }
+                MenuItem { text: root.image ? "Open in default viewer" : "Open in default player"; icon: Icons.open; clicked => { root.open-external(); menu.close(); } }
                 MenuItem { text: "Open file location"; icon: Icons.folder; clicked => { root.show-in-folder(); menu.close(); } }
                 MenuItem { text: "Move to Recycle Bin"; icon: Icons.trash; danger: true; clicked => { root.delete(); menu.close(); } }
             }
