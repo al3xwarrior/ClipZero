@@ -122,6 +122,7 @@ fn start_props(s: &Settings) -> Value {
         "encoder": s.encoder,
         "codec": name(serde_json::to_value(s.codec).unwrap_or_default()),
         "capture": name(serde_json::to_value(s.capture).unwrap_or_default()),
+        "desktop_mode": on(s.desktop_mode),
         "game_audio": on(s.system_audio),
         "game_sounds_only": on(s.game_audio_only),
         "microphone": on(s.microphone),

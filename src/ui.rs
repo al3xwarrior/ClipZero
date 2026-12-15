@@ -1525,6 +1525,7 @@ impl Ui {
             encoder: c.encoder.index(&s.encoder),
             codec: c.codec.index(&s.codec),
             capture: c.capture.index(&s.capture),
+            desktop_mode: s.desktop_mode,
             system_audio: s.system_audio,
             game_audio_only: s.game_audio_only,
             system_device: c.system_device.index(&s.system_audio_device),
@@ -1567,7 +1568,8 @@ impl Ui {
         self.light = s.light_mode;
         self.title_bar();
         let mb = s.codec.bitrate(s.bitrate_mbps) as f64 * (s.replay_seconds + 1) as f64 / 8.0;
-        w.set_buffer_hint(format!("Kept in memory while a game runs: about {mb:.0} MB (at most 4 GB: longer custom lengths are shortened).").into());
+        let held = if s.desktop_mode { "Kept in memory all the time in desktop mode" } else { "Kept in memory while a game runs" };
+        w.set_buffer_hint(format!("{held}: about {mb:.0} MB (at most 4 GB: longer custom lengths are shortened).").into());
         self.quality = format!("{} / {} FPS", s.height.map_or("Native".into(), |h| format!("{h}p")), s.fps);
 
         // Games page: custom games first, then the built-in list, then games detected and recorded
@@ -1614,6 +1616,7 @@ impl Ui {
             encoder: c.encoder.value(u.encoder).unwrap_or_else(|| base.encoder.clone()),
             codec: c.codec.value(u.codec).unwrap_or(base.codec),
             capture: c.capture.value(u.capture).unwrap_or(base.capture),
+            desktop_mode: u.desktop_mode,
             system_audio: u.system_audio,
             game_audio_only: u.game_audio_only,
             system_audio_device: c.system_device.value(u.system_device).unwrap_or_else(|| base.system_audio_device.clone()),

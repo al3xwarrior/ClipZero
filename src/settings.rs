@@ -73,6 +73,8 @@ pub struct Settings {
     /// Video format of new clips. HEVC and AV1 are offered when the PC can encode and play them.
     pub codec: crate::mux::Codec,
     pub capture: CaptureMode,
+    /// Desktop mode: always record the monitor in use instead of waiting for a game.
+    pub desktop_mode: bool,
     pub system_audio: bool,
     /// Record only the game's own sounds (not voice chat or music) when Windows supports it.
     pub game_audio_only: bool,
@@ -150,6 +152,7 @@ impl Default for Settings {
             encoder: "auto".into(),
             codec: Default::default(),
             capture: CaptureMode::Window,
+            desktop_mode: false,
             system_audio: true,
             game_audio_only: false,
             microphone: true,
@@ -275,6 +278,7 @@ mod tests {
         assert!(err.is_none());
         assert_eq!((s.fps, s.hotkey.as_str(), s.replay_seconds), (240, "Alt+F10", 30));
         assert_eq!(s.custom_games[0].exe, "mygame.exe");
+        assert!(!s.desktop_mode, "desktop mode is off unless turned on");
         s.save_to(&path).unwrap();
         assert!(!path.with_extension("json.tmp").exists(), "the temporary file is renamed into place");
         assert_eq!(Settings::load_from(&path).0, s, "saving over an existing file");

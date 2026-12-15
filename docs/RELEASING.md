@@ -69,7 +69,7 @@ Output goes to `dist\`. Without `CLIPZERO_UPDATE_KEY`, everything except `update
    key is refused.
 3. If the version is newer, one notification is shown per version, and Home and Settings › About
    show **Update to x.y.z**. Nothing installs until the user clicks it, and the button is disabled
-   while a game is being recorded.
+   while a game is being recorded (in desktop mode: until recording is paused).
 4. ClipZero downloads the installer, checks its SHA-256 against the signed manifest, starts it
    with `/SILENT` and exits. The installer replaces the files and starts ClipZero again.
    Settings, clips and the startup choice are kept.

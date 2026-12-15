@@ -84,6 +84,13 @@ impl Target {
     }
 }
 
+/// A generation number no other captured texture has had in this process, so the encoder
+/// notices a new texture also when a session switches to another capture (desktop mode).
+fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The most recent captured frame. Replaced (with a new generation) when the
 /// captured window changes size.
 pub struct Latest {
@@ -161,7 +168,7 @@ impl Capture {
         };
         let size = item.Size()?;
         let (w, h) = (size.Width.max(1) as u32, size.Height.max(1) as u32);
-        let latest = Arc::new(Mutex::new(Latest { texture: create_texture(&gpu.device, w, h)?, width: w, height: h, generation: 0 }));
+        let latest = Arc::new(Mutex::new(Latest { texture: create_texture(&gpu.device, w, h)?, width: w, height: h, generation: next_generation() }));
 
         let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&gpu.device.cast::<IDXGIDevice>()?)? }.cast()?;
         let format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
@@ -197,7 +204,7 @@ impl Capture {
                 let device = unsafe { ctx.GetDevice()? };
                 let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)? }.cast()?;
                 pool.Recreate(&d3d, format, 2, SizeInt32 { Width: content.Width, Height: content.Height })?;
-                *l = Latest { texture: create_texture(&device, w, h)?, width: w, height: h, generation: l.generation + 1 };
+                *l = Latest { texture: create_texture(&device, w, h)?, width: w, height: h, generation: next_generation() };
                 return Ok(());
             }
             let src: ID3D11Texture2D = unsafe { frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()? };

@@ -51,6 +51,8 @@ export struct UiSettings {
     encoder: int,
     codec: int,
     capture: int,
+    // Record the monitor in use all the time instead of waiting for a game.
+    desktop-mode: bool,
     system-audio: bool,
     game-audio-only: bool,
     system-device: int,
@@ -284,27 +286,48 @@ component RecordingControls inherits HorizontalLayout {
     in property <string> time;
     in property <string> hotkey;
     in property <string> screenshot-hotkey;
+    // Desktop mode: the whole monitor in use is recorded, so there is no program to pick.
+    in property <bool> desktop-mode;
     callback quick-clip();
     callback screenshot();
     callback pause-toggled();
+    callback desktop-toggled(bool);
     // Clicking the pill while recording: pick another program to record instead.
     callback switch-game();
+    property <bool> can-switch: recording && !desktop-mode;
     spacing: 12px;
     alignment: end;
+    // A clicked Switch no longer follows its binding, so a change made elsewhere (tray, Settings) is copied in.
+    changed desktop-mode => { sw.checked = root.desktop-mode; }
+    HorizontalLayout {
+        spacing: 8px;
+        dlabel := Rectangle {
+            width: dtext.preferred-width;
+            dtext := Text { text: "Desktop"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+            dtouch := TouchArea { mouse-cursor: pointer; clicked => { root.desktop-toggled(!root.desktop-mode); } }
+            TipTimer { tip: "Record your whole screen all the time, following you between monitors, instead of only games"; hovered: dtouch.has-hover; at: dlabel.absolute-position; w: dlabel.width; h: dlabel.height; }
+        }
+        sw := Switch {
+            y: (parent.height - self.height) / 2;
+            label: "Record entire desktop";
+            checked: root.desktop-mode;
+            toggled(on) => { root.desktop-toggled(on); }
+        }
+    }
     box := Rectangle {
-        property <string> tip: recording ? "Recording the wrong program? Pick another one" : "";
+        property <string> tip: root.can-switch ? "Recording the wrong program? Pick another one" : "";
         height: 40px;
         width: pill.preferred-width + 24px;
         y: (parent.height - self.height) / 2;
         border-radius: 8px;
         background: recording ? (touch.has-hover ? (Theme.light ? #fbd5d5 : #4a1c1c) : (Theme.light ? #fde8e8 : #3a1515)) : Theme.card;
         accessible-role: button;
-        accessible-enabled: recording;
-        accessible-label: recording ? "Recording " + game + ". Record another program" : paused ? "Paused" : "Not recording";
-        accessible-action-default => { if (recording) { root.switch-game(); } }
+        accessible-enabled: root.can-switch;
+        accessible-label: root.can-switch ? "Recording " + game + ". Record another program" : recording ? "Recording " + game : paused ? "Paused" : "Not recording";
+        accessible-action-default => { if (root.can-switch) { root.switch-game(); } }
         touch := TouchArea {
-            enabled: root.recording;
-            mouse-cursor: root.recording ? pointer : default;
+            enabled: root.can-switch;
+            mouse-cursor: root.can-switch ? pointer : default;
             clicked => { Tip.hide(box.tip); root.switch-game(); }
         }
         TipTimer { tip: box.tip; hovered: touch.has-hover; at: box.absolute-position; w: box.width; h: box.height; }
@@ -335,7 +358,7 @@ component RecordingControls inherits HorizontalLayout {
                 Text { text: recording ? "Recording · " + game : paused ? "Paused" : "Not recording"; color: recording ? (Theme.light ? #c62828 : #ff8080) : paused ? Theme.accent-text : Theme.muted; font-size: 12px; font-weight: 600; }
                 if recording: Text { text: time; color: Theme.muted; font-size: 11px; }
             }
-            if recording: Icon { d: Icons.chevron; y: (parent.height - self.height) / 2; width: 10px; height: 10px; color: Theme.muted; }
+            if root.can-switch: Icon { d: Icons.chevron; y: (parent.height - self.height) / 2; width: 10px; height: 10px; color: Theme.muted; }
         }
     }
     Button {
@@ -343,7 +366,7 @@ component RecordingControls inherits HorizontalLayout {
         height: 40px;
         icon: paused ? Icons.play : Icons.pause;
         text: paused ? "Resume" : "Pause";
-        tooltip: paused ? "Start recording games again" : "Stop recording for now (nothing is kept until you resume)";
+        tooltip: paused ? (desktop-mode ? "Start recording your desktop again" : "Start recording games again") : "Stop recording for now (nothing is kept until you resume)";
         clicked => { root.pause-toggled(); }
     }
     Button {
@@ -353,7 +376,8 @@ component RecordingControls inherits HorizontalLayout {
         icon: Icons.camera;
         text: "Screenshot";
         badge: screenshot-hotkey;
-        tooltip: recording ? "Save a picture of your game (or press " + screenshot-hotkey + " in game)" : "Start a game first: screenshots are taken of the game being recorded";
+        tooltip: desktop-mode ? (recording ? "Save a picture of your screen (or press " + screenshot-hotkey + ")" : "Resume recording first")
+            : recording ? "Save a picture of your game (or press " + screenshot-hotkey + " in game)" : "Start a game first: screenshots are taken of the game being recorded";
         clicked => { root.screenshot(); }
     }
     Button {
@@ -364,7 +388,8 @@ component RecordingControls inherits HorizontalLayout {
         icon: Icons.film;
         text: "Clip";
         badge: hotkey;
-        tooltip: recording ? "Save the last moments of your game as a clip (or press " + hotkey + " in game)" : "Start a game first: clips are saved from the game being recorded";
+        tooltip: desktop-mode ? (recording ? "Save the last moments of your screen as a clip (or press " + hotkey + ")" : "Resume recording first")
+            : recording ? "Save the last moments of your game as a clip (or press " + hotkey + " in game)" : "Start a game first: clips are saved from the game being recorded";
         clicked => { root.quick-clip(); }
     }
 }
@@ -685,9 +710,11 @@ export component MainWindow inherits Window {
                             hotkey: root.settings.hotkey;
                             paused: root.status-kind == 2;
                             screenshot-hotkey: root.settings.screenshot-hotkey;
+                            desktop-mode: root.settings.desktop-mode;
                             quick-clip => { root.quick-clip(); }
                             screenshot => { root.screenshot(); }
                             pause-toggled => { root.pause-toggled(); }
+                            desktop-toggled(on) => { root.settings.desktop-mode = on; root.settings-changed(); }
                             switch-game => { root.switch-game(); }
                         }
                     }
@@ -703,7 +730,7 @@ export component MainWindow inherits Window {
                                 Text { text: "ClipZero " + root.update-version + " is available"; color: Theme.text; font-size: 13.5px; font-weight: 600; }
                                 Text {
                                     text: root.update-status != "" && root.update-busy ? root.update-status
-                                        : root.update-installs && root.recording ? "Updates install when no game is being recorded."
+                                        : root.update-installs && root.recording ? (root.settings.desktop-mode ? "Pause recording to install the update." : "Updates install when no game is being recorded.")
                                         : root.update-notes;
                                     color: Theme.muted;
                                     font-size: 12.5px;
@@ -788,7 +815,7 @@ export component MainWindow inherits Window {
                     if root.library-rows.length == 0: EmptyState {
                         vertical-stretch: 1;
                         title: root.clip-count == 0 ? "No clips yet" : "No matching clips";
-                        text: root.clip-count == 0 ? "Start a game and press " + root.settings.hotkey + " to save the last moments. Clips appear here." : "Try a different search or filter.";
+                        text: root.clip-count == 0 ? (root.settings.desktop-mode ? "Press " : "Start a game and press ") + root.settings.hotkey + " to save the last moments. Clips appear here." : "Try a different search or filter.";
                     }
                     if root.library-rows.length > 0: ClipGrid {
                         vertical-stretch: 1;
@@ -805,7 +832,8 @@ export component MainWindow inherits Window {
                     spacing: 18px;
                     PageHeader {
                         title: "Games";
-                        subtitle: "Recorded automatically: any game Windows or a launcher knows, plus these.";
+                        subtitle: root.settings.desktop-mode ? "Desktop mode is on: your whole screen is recorded, so games aren't looked for. Turn it off on Home or in Settings."
+                            : "Recorded automatically: any game Windows or a launcher knows, plus these.";
                         Button {
                             y: (parent.height - self.height) / 2;
                             primary: true;
@@ -903,7 +931,12 @@ export component MainWindow inherits Window {
                                     padding: 18px;
                                     spacing: 10px;
                                     CardTitle { text: "Recording"; icon: Icons.video; }
-                                    Text { text: "Changes apply when the next game starts recording."; color: Theme.faint; font-size: 12px; }
+                                    Text { text: root.settings.desktop-mode ? "In desktop mode, changes apply right away (the replay buffer starts over)." : "Changes apply when the next game starts recording."; color: Theme.faint; font-size: 12px; }
+                                    SettingRow {
+                                        label: "Record entire desktop";
+                                        hint: "Always records the monitor you're using, switching when you focus a window or move the mouse to another monitor. Games aren't looked for while this is on.";
+                                        Switch { y: (parent.height - self.height) / 2; label: "Record entire desktop"; checked: root.settings.desktop-mode; toggled(on) => { root.settings.desktop-mode = on; root.settings-changed(); } }
+                                    }
                                     SettingRow {
                                         label: "Resolution";
                                         CustomDropdown {
@@ -950,8 +983,8 @@ export component MainWindow inherits Window {
                                     }
                                     SettingRow {
                                         label: "Capture";
-                                        hint: "Window capture keeps other windows out of your clips.";
-                                        Dropdown { label: "Capture"; options: root.capture-options; current-index: root.settings.capture; selected(i) => { root.settings.capture = i; root.settings-changed(); } }
+                                        hint: root.settings.desktop-mode ? "Desktop mode always records the whole monitor." : "Window capture keeps other windows out of your clips.";
+                                        Dropdown { enabled: !root.settings.desktop-mode; label: "Capture"; options: root.capture-options; current-index: root.settings.capture; selected(i) => { root.settings.capture = i; root.settings-changed(); } }
                                     }
                                 }
                             }
@@ -967,8 +1000,8 @@ export component MainWindow inherits Window {
                                     }
                                     SettingRow {
                                         label: "Game sounds only";
-                                        hint: "Leaves voice chat, music and other apps out of the game track. If Windows can't separate them, everything is recorded.";
-                                        Switch { y: (parent.height - self.height) / 2; enabled: root.settings.system-audio; label: "Game sounds only"; checked: root.settings.game-audio-only; toggled(on) => { root.settings.game-audio-only = on; root.settings-changed(); } }
+                                        hint: root.settings.desktop-mode ? "Desktop mode records every app's sound." : "Leaves voice chat, music and other apps out of the game track. If Windows can't separate them, everything is recorded.";
+                                        Switch { y: (parent.height - self.height) / 2; enabled: root.settings.system-audio && !root.settings.desktop-mode; label: "Game sounds only"; checked: root.settings.game-audio-only; toggled(on) => { root.settings.game-audio-only = on; root.settings-changed(); } }
                                     }
                                     SettingRow {
                                         label: "Output device";

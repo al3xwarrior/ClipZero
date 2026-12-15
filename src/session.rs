@@ -82,11 +82,14 @@ pub type EventSink = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 /// A captured frame as (width, height, BGRA rows), or why there is none.
 pub type Screenshot = Result<(u32, u32, Vec<u8>), String>;
 type ShotRequest = Arc<Mutex<Option<mpsc::Sender<Screenshot>>>>;
+/// A new capture target for the running session (desktop mode moving to another monitor).
+type Retarget = Arc<Mutex<Option<Target>>>;
 
 pub struct Session {
     replay: Arc<Mutex<Replay>>,
     stop: Arc<AtomicBool>,
     shot: ShotRequest,
+    retarget: Retarget,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -109,19 +112,27 @@ impl Session {
             threads.push(audio::spawn(source, device, track, t0, replay.clone(), stop.clone(), events.clone()));
         }
         let shot = ShotRequest::default();
-        let (r, s, sh) = (replay.clone(), stop.clone(), shot.clone());
+        let retarget = Retarget::default();
+        let (r, s, sh, rt) = (replay.clone(), stop.clone(), shot.clone(), retarget.clone());
         threads.push(
             std::thread::Builder::new()
                 .name("video".into())
                 .spawn(move || {
                     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                    if let Err(e) = video_thread(&cfg, start, &r, &s, &sh, &events) {
+                    if let Err(e) = video_thread(&cfg, start, &r, &s, &sh, &rt, &events) {
                         events(SessionEvent::Failed(e.to_string()));
                     }
                 })
                 .expect("spawn video thread"),
         );
-        Self { replay, stop, shot, threads }
+        Self { replay, stop, shot, retarget, threads }
+    }
+
+    /// Captures `target` from now on, keeping the encoder and the replay buffer. The output
+    /// size stays the same: a target of another size is letterboxed, so callers switch only
+    /// between targets of the same size and start a new session otherwise.
+    pub fn retarget(&self, target: Target) {
+        *self.retarget.lock().unwrap() = Some(target);
     }
 
     /// Asks the video thread for the latest captured frame (at capture size, not scaled).
@@ -149,10 +160,10 @@ fn even(v: u32) -> u32 {
     (v & !1).max(2)
 }
 
-fn video_thread(cfg: &SessionConfig, start: Instant, replay: &Mutex<Replay>, stop: &AtomicBool, shot: &ShotRequest, events: &EventSink) -> windows::core::Result<()> {
+fn video_thread(cfg: &SessionConfig, start: Instant, replay: &Mutex<Replay>, stop: &AtomicBool, shot: &ShotRequest, retarget: &Retarget, events: &EventSink) -> windows::core::Result<()> {
     let mut monitor = ProcessMonitor::new();
     let gpu = Gpu::new()?;
-    let capture = Capture::start(&gpu, cfg.target, cfg.fps)?;
+    let mut capture = Capture::start(&gpu, cfg.target, cfg.fps)?;
     // Record at the monitor's resolution (optionally scaled) so a game switching
     // between windowed and fullscreen keeps a stable output size.
     let (mw, mh) = cfg.target.monitor_size();
@@ -208,6 +219,19 @@ fn video_thread(cfg: &SessionConfig, start: Instant, replay: &Mutex<Replay>, sto
             dropped += due - n - 1;
             n = due;
         }
+        let new_target = retarget.lock().unwrap().take();
+        if let Some(target) = new_target {
+            match Capture::start(&gpu, target, cfg.fps) {
+                // The old capture is closed when replaced. Until the new one delivers a frame,
+                // the encoder keeps sampling the old texture (it holds a view of it).
+                Ok(c) => {
+                    capture = c;
+                    (last_captured, repeats, closed_reported) = (0, 0, false);
+                    crate::log::debug(format_args!("capture switched to {target:?}"));
+                }
+                Err(e) => events(SessionEvent::Warning(format!("could not switch capture to {target:?}: {}", e.message()))),
+            }
+        }
         // Nothing to encode until the first frame arrives (e.g. the window starts minimised).
         let captured = capture.frames_captured.load(Ordering::Relaxed);
         if captured == last_captured && captured > 0 && repeats < max_repeats {
@@ -254,4 +278,81 @@ fn video_thread(cfg: &SessionConfig, start: Instant, replay: &Mutex<Replay>, sto
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::{
+        Win32::{
+            Foundation::{LPARAM, RECT},
+            Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
+            Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup},
+            UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+        },
+        core::BOOL,
+    };
+
+    unsafe extern "system" fn add_monitor(m: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
+        unsafe { (*(list.0 as *mut Vec<isize>)).push(m.0 as isize) };
+        true.into()
+    }
+
+    /// Desktop mode's switch to another monitor of the same size: the session keeps its encoder
+    /// and replay buffer, and the video carries on without a gap. With one monitor it switches
+    /// to the same monitor, which still replaces the capture. The clip is left in the temp folder.
+    #[test]
+    #[ignore = "needs a GPU with hardware encoders (best with two monitors of the same size)"]
+    fn retarget_keeps_recording() {
+        let mut monitors: Vec<isize> = Vec::new();
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+            let _ = EnumDisplayMonitors(None, None, Some(add_monitor), LPARAM(&mut monitors as *mut _ as isize));
+        }
+        let first = monitors[0];
+        let size = Target::Monitor(first).monitor_size();
+        let second = monitors.iter().copied().find(|&m| m != first && Target::Monitor(m).monitor_size() == size).unwrap_or(first);
+        eprintln!("{} monitors; switching {first:#x} -> {second:#x} ({}x{})", monitors.len(), size.0, size.1);
+        let cfg = SessionConfig {
+            target: Target::Monitor(first),
+            fps: 30,
+            bitrate: 8_000_000,
+            height: None,
+            replay_seconds: 30,
+            system_audio: false,
+            microphone: false,
+            system_device: None,
+            microphone_device: None,
+            game_pid: None,
+            encoder: "auto".into(),
+            codec: Codec::H264,
+            stats_interval: Duration::from_secs(60),
+        };
+        let problems = Arc::new(Mutex::new(Vec::new()));
+        let p = problems.clone();
+        let events: EventSink = Arc::new(move |e| match e {
+            SessionEvent::Failed(m) | SessionEvent::Warning(m) => p.lock().unwrap().push(m),
+            _ => {}
+        });
+        let session = Session::start(cfg, events);
+        std::thread::sleep(Duration::from_secs(2));
+        session.retarget(Target::Monitor(second));
+        std::thread::sleep(Duration::from_secs(2));
+        let clip = session.clip().expect("frames were encoded");
+        session.stop();
+        assert!(problems.lock().unwrap().is_empty(), "{:?}", problems.lock().unwrap());
+
+        let pts: Vec<i64> = clip.video.iter().map(|p| p.pts).collect();
+        let span = (pts[pts.len() - 1] - pts[0]) as f64 / 1e7;
+        let gap = pts.windows(2).map(|w| w[1] - w[0]).max().unwrap() as f64 / 1e7;
+        eprintln!("{} frames over {span:.2} s, longest gap {:.0} ms", pts.len(), gap * 1000.0);
+        assert!(span > 3.0, "recording carried on after the switch ({span:.2} s)");
+        assert!(gap < 0.5, "no gap at the switch ({gap:.2} s)");
+        assert_eq!((clip.width, clip.height), (size.0 & !1, size.1 & !1));
+        let out = std::env::temp_dir().join("clipzero_retarget_test.mp4");
+        crate::mux::write_mp4(&out, &clip).unwrap();
+        eprintln!("clip: {}", out.display());
+    }
 }

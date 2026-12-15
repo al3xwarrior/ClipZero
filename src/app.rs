@@ -2,10 +2,12 @@
 //! autostart and the main window, all driven by one message loop (Slint's,
 //! which also dispatches the hidden tray window's messages).
 //!
-//! Nothing here polls. Wake-ups come from:
+//! Wake-ups come from:
 //! - a foreground-window event hook (game detection),
 //! - a thread-pool wait on the game's process handle (game exit),
-//! - `WM_HOTKEY`, tray-icon messages, and messages posted by recording and save threads.
+//! - `WM_HOTKEY`, tray-icon messages, and messages posted by recording and save threads,
+//! - in desktop mode only, a 250 ms timer that checks which monitor the focused window and the
+//!   cursor are on (two cheap calls; no event says a window moved to another monitor).
 
 use std::{
     cell::RefCell,
@@ -23,7 +25,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, ReleaseDC, SetDIBits},
+        Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SetDIBits},
         Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup},
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
@@ -77,6 +79,9 @@ const ID_SETTINGS: usize = 13;
 const ID_STARTUP: usize = 15;
 const ID_EXIT: usize = 16;
 const ID_OPEN: usize = 17;
+const ID_DESKTOP: usize = 18;
+/// What desktop-mode recordings are called: their folder and name in the library.
+const DESKTOP: &str = "Desktop";
 /// Settings page index in the window (see ui/main.slint).
 const PAGE_SETTINGS: i32 = 3;
 /// Tray icon selected with the keyboard (NIN_SELECT | NINF_KEY; not exported by the windows crate).
@@ -225,6 +230,55 @@ struct Recording {
     wait: HANDLE,
     id: u64,
     started: Instant,
+    /// Desktop mode: the whole monitor `monitor`, recorded at `size`, with no game behind it.
+    desktop: bool,
+    monitor: isize,
+    size: (u32, u32),
+}
+
+/// Desktop mode: which monitor to record. The focused window's monitor and the cursor's are
+/// both watched, and whichever moved to another monitor last wins.
+#[derive(Default)]
+struct Follow {
+    /// Monitor of the focused window, as last seen (0 = not looked yet).
+    focus: isize,
+    /// Monitor under the cursor, once it stayed there for two checks.
+    cursor: isize,
+    /// A monitor the cursor just moved onto, and for how many checks it has been there.
+    cursor_new: (isize, u32),
+    /// The monitor that changed last: the one to record.
+    want: isize,
+    /// A known game is in front, so automatic compression waits (`share_defer`).
+    game_in_front: bool,
+}
+
+/// The monitor a focused window is on, or None for windows that say nothing about where the
+/// user is: hidden or minimized ones, and the desktop itself, which spans every monitor.
+fn focus_monitor(hwnd: HWND) -> Option<isize> {
+    unsafe {
+        if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut class = [0u16; 16];
+        let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
+        if matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW") {
+            return None;
+        }
+        Some(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize)
+    }
+}
+
+fn cursor_monitor() -> isize {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+        MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST).0 as isize
+    }
+}
+
+/// The settings a running session was started with: a change restarts desktop recording.
+fn session_settings(s: &Settings) -> impl PartialEq + use<> {
+    (s.fps, s.bitrate_mbps, s.height, s.replay_seconds, s.encoder.clone(), s.codec, s.system_audio, s.microphone, s.system_audio_device.clone(), s.microphone_device.clone())
 }
 
 struct SavedClip {
@@ -280,6 +334,9 @@ pub(crate) struct App {
     recheck_timer: slint::Timer,
     /// The (clip, screenshot) hotkeys last registered, so a key in use is reported once.
     hotkeys_applied: [String; 2],
+    /// Desktop mode: the monitor to record, and the timer that keeps it current.
+    follow: Follow,
+    desktop_timer: slint::Timer,
 }
 
 /// Runs the background app until the user exits it. Returns the process exit code.
@@ -435,7 +492,10 @@ unsafe fn create_app() -> windows::core::Result<()> {
             recheck: (0, 0),
             recheck_timer: slint::Timer::default(),
             hotkeys_applied: Default::default(),
+            follow: Follow::default(),
+            desktop_timer: slint::Timer::default(),
         };
+        app.sync_desktop_timer();
         app.add_tray_icon();
         app.apply_settings();
         crate::telemetry::set_enabled(app.settings.telemetry);
@@ -459,7 +519,7 @@ unsafe fn create_app() -> windows::core::Result<()> {
         app.update_timer.start(slint::TimerMode::Repeated, Duration::from_secs(24 * 3600), || with_app(|a| a.check_for_update(false)));
         slint::Timer::single_shot(Duration::from_secs(20), || with_app(|a| a.check_for_update(false)));
         APP.with(|a| *a.borrow_mut() = Some(app));
-        // A game may already be running in the foreground.
+        // A game may already be running in the foreground (in desktop mode: recording starts).
         let _ = PostMessageW(Some(hwnd), WM_FOREGROUND, WPARAM(GetForegroundWindow().0 as usize), LPARAM(0));
         Ok(())
     }
@@ -569,6 +629,15 @@ impl App {
                 self.on_shot_done(result);
             }
             WM_SECOND_INSTANCE => self.show_window(None),
+            // Monitors added, removed or set to another resolution: the recorded one may be gone.
+            WM_DISPLAYCHANGE => {
+                if let Some(r) = self.rec.as_ref().filter(|r| r.desktop)
+                    && Target::Monitor(r.monitor).monitor_size() != r.size
+                {
+                    self.restart_desktop("display settings changed");
+                }
+                return None;
+            }
             m if m == self.taskbar_created => self.add_tray_icon(),
             _ => return None,
         }
@@ -581,6 +650,10 @@ impl App {
             ID_PAUSE => self.toggle_pause(),
             ID_OPEN => self.show_window(None),
             ID_OPEN_FOLDER => self.open_clips_folder(),
+            ID_DESKTOP => {
+                let on = !self.settings.desktop_mode;
+                self.update_settings(|s| s.desktop_mode = on);
+            }
             ID_SETTINGS => self.show_window(Some(PAGE_SETTINGS)),
             ID_STARTUP => {
                 let on = !autostart::is_enabled();
@@ -609,6 +682,8 @@ impl App {
             let save_flags = if self.rec.is_some() { MF_STRING } else { MF_STRING | MF_GRAYED };
             item(save_flags, ID_SAVE, &format!("Save clip\t{}", self.settings.hotkey))?;
             item(MF_STRING, ID_PAUSE, if self.paused { "Resume recording" } else { "Pause recording" })?;
+            let desktop = if self.settings.desktop_mode { MF_STRING | MF_CHECKED } else { MF_STRING };
+            item(desktop, ID_DESKTOP, "Record entire desktop")?;
             AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
             item(MF_STRING, ID_OPEN_FOLDER, "Open clips folder")?;
             item(MF_STRING, ID_SETTINGS, "Settings")?;
@@ -624,6 +699,7 @@ impl App {
         match (&self.rec, self.paused) {
             (_, true) => "Paused".into(),
             (Some(r), _) => format!("Recording {}", r.game.name),
+            (None, _) if self.settings.desktop_mode => "Not recording".into(),
             (None, _) => "Waiting for a game".into(),
         }
     }
@@ -634,6 +710,8 @@ impl App {
         if new == self.settings {
             return;
         }
+        let desktop_changed = new.desktop_mode != self.settings.desktop_mode;
+        let session_changed = session_settings(&new) != session_settings(&self.settings);
         let dir_changed = new.clips_dir != self.settings.clips_dir;
         let cleanup_changed = dir_changed || (new.cleanup_gb, new.cleanup_days) != (self.settings.cleanup_gb, self.settings.cleanup_days);
         crate::telemetry::set_enabled(new.telemetry);
@@ -663,6 +741,26 @@ impl App {
                 ui.sync();
             }
         }
+        self.sync_desktop_timer();
+        if desktop_changed {
+            let on = self.settings.desktop_mode;
+            log(format!("desktop mode {}", if on { "on" } else { "off" }));
+            self.stop_recording(if on { "desktop mode on" } else { "desktop mode off" });
+            (self.problem, self.failures) = (None, (0, 0));
+            if !on {
+                self.notify("Desktop recording off", "ClipZero records games again when they start.", false);
+            } else if !self.paused {
+                let monitor = self.desktop_reset();
+                self.start_desktop(monitor, true);
+            }
+        } else if self.settings.desktop_mode && session_changed && !self.paused {
+            // Desktop recording never ends by itself, so new recording settings apply now.
+            self.problem = None;
+            self.restart_desktop("recording settings changed");
+        }
+        if self.settings.desktop_mode {
+            return self.update_tooltip();
+        }
         // Stop recording a game that was just excluded; start recording one that just became recordable.
         if let Some(r) = &self.rec
             && self.detector.match_window(HWND(r.hwnd as _)).is_none()
@@ -672,6 +770,84 @@ impl App {
         if self.rec.is_none() {
             self.on_foreground(unsafe { GetForegroundWindow() });
         }
+    }
+
+    /// Desktop mode checks 4 times a second which monitor is in use; otherwise nothing runs.
+    fn sync_desktop_timer(&mut self) {
+        if !self.settings.desktop_mode {
+            self.desktop_timer.stop();
+        } else if !self.desktop_timer.running() {
+            self.desktop_timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), || with_app(App::desktop_tick));
+        }
+    }
+
+    /// Desktop mode: forgets which monitor moved last and picks the one in use now: the focused
+    /// window's, or the cursor's when nothing is focused.
+    fn desktop_reset(&mut self) -> isize {
+        let cursor = cursor_monitor();
+        let focus = focus_monitor(unsafe { GetForegroundWindow() });
+        let game_in_front = self.follow.game_in_front;
+        self.follow = Follow { focus: focus.unwrap_or(0), cursor, cursor_new: (cursor, 0), want: focus.unwrap_or(cursor), game_in_front };
+        self.follow.want
+    }
+
+    /// Desktop mode: follows the user to another monitor (from the timer and on focus changes).
+    fn desktop_tick(&mut self) {
+        if !self.settings.desktop_mode || self.paused {
+            return;
+        }
+        if self.follow.want == 0 {
+            self.desktop_reset();
+        }
+        let f = &mut self.follow;
+        if let Some(m) = focus_monitor(unsafe { GetForegroundWindow() })
+            && m != f.focus
+        {
+            (f.focus, f.want) = (m, m);
+        }
+        let c = cursor_monitor();
+        if c == f.cursor {
+            f.cursor_new = (c, 0);
+        } else {
+            f.cursor_new = (c, if f.cursor_new.0 == c { f.cursor_new.1 + 1 } else { 1 });
+            // Two checks in a row (a quarter to half a second), so sweeping across a monitor
+            // on the way to another doesn't switch.
+            if f.cursor_new.1 >= 2 {
+                (f.cursor, f.want) = (c, c);
+            }
+        }
+        let want = f.want;
+        match &self.rec {
+            Some(r) if r.desktop && r.monitor != want => self.switch_monitor(want),
+            // Not after a failure: that waits for the user (resume or a settings change).
+            None if self.problem.is_none() => self.start_desktop(want, false),
+            _ => {}
+        }
+    }
+
+    /// Desktop mode: records `monitor` instead. One of the same size takes over the running
+    /// session (the replay buffer keeps what it has); another size starts a new session at that
+    /// monitor's resolution, so the buffer starts over.
+    fn switch_monitor(&mut self, monitor: isize) {
+        let Some(r) = self.rec.as_mut() else { return };
+        let size = Target::Monitor(monitor).monitor_size();
+        if size == r.size && Target::Monitor(r.monitor).monitor_size() == r.size {
+            r.session.retarget(Target::Monitor(monitor));
+            r.monitor = monitor;
+            crate::log::debug(format_args!("desktop: switched to monitor {monitor:#x} ({}x{})", size.0, size.1));
+        } else {
+            log(format!("desktop: switching to a {}x{} monitor; recording starts over", size.0, size.1));
+            self.stop_recording("moved to another monitor");
+            self.start_desktop(monitor, false);
+        }
+    }
+
+    /// Desktop mode: a new session on the monitor in use now (the old one is stopped).
+    fn restart_desktop(&mut self, reason: &str) {
+        let monitor = self.rec.as_ref().filter(|r| r.desktop && Target::Monitor(r.monitor).monitor_size() == r.size).map(|r| r.monitor);
+        self.stop_recording(reason);
+        let monitor = monitor.unwrap_or_else(|| self.desktop_reset());
+        self.start_desktop(monitor, false);
     }
 
     /// Storage cleanup (Storage page): moves old clips to the Recycle Bin on a worker thread.
@@ -717,9 +893,9 @@ impl App {
         });
     }
 
-    /// A game is being recorded.
+    /// A game is being recorded (in desktop mode: a known game is in front).
     pub(crate) fn gaming(&self) -> bool {
-        self.rec.is_some()
+        self.rec.as_ref().is_some_and(|r| !r.desktop || self.follow.game_in_front)
     }
 
     pub(crate) fn update_settings(&mut self, f: impl FnOnce(&mut Settings)) {
@@ -767,6 +943,17 @@ impl App {
     fn on_foreground(&mut self, hwnd: HWND) {
         if self.paused || hwnd.is_invalid() {
             return;
+        }
+        if self.settings.desktop_mode {
+            // Games aren't recorded on their own, but automatic compression still waits for them.
+            let game = self.detector.match_window(hwnd).is_some();
+            if game != self.follow.game_in_front {
+                self.follow.game_in_front = game;
+                if self.rec.is_some() {
+                    self.sharer.set_gaming(game);
+                }
+            }
+            return self.desktop_tick();
         }
         self.match_foreground(hwnd);
         // A game's window often comes to the front before it is recordable: still hidden or
@@ -821,6 +1008,9 @@ impl App {
         if self.rec.as_ref().is_some_and(|r| r.hwnd == hwnd.0 as isize) {
             return true;
         }
+        if self.settings.desktop_mode {
+            return false; // the Home page doesn't offer it then
+        }
         self.stop_recording("switched by the user");
         self.match_foreground(hwnd);
         self.rec.is_some()
@@ -845,26 +1035,12 @@ impl App {
             }
             (process, wait)
         };
-        let cfg = SessionConfig {
-            target,
-            fps: s.fps,
-            bitrate: s.bitrate_mbps * 1_000_000,
-            height: s.height,
-            replay_seconds: s.replay_seconds,
-            system_audio: s.system_audio,
-            microphone: s.microphone,
-            system_device: s.system_audio_device.clone(),
-            microphone_device: s.microphone_device.clone(),
-            game_pid: s.game_audio_only.then_some(pid),
-            encoder: s.encoder.clone(),
-            codec: s.codec,
-            // Developer mode: recording stats every 10 s instead of every minute.
-            stats_interval: Duration::from_secs(if s.developer_mode { 10 } else { 60 }),
-        };
+        let cfg = self.session_config(target, s.game_audio_only.then_some(pid));
         crate::log::debug(format_args!("session config: {cfg:?}"));
         self.next_id += 1;
         let id = self.next_id;
         let sink: EventSink = Arc::new(move |e| post_boxed(WM_SESSION_EVENT, (id, e)));
+        let s = &self.settings;
         log(format!("recording {} (pid {pid}, {:?})", game.name, s.capture));
         let session = Session::start(cfg, sink);
         let body = format!("Press {} to save the last {} seconds.", s.hotkey, s.replay_seconds);
@@ -880,19 +1056,64 @@ impl App {
                 ui.set_game_paths(&self.settings.game_paths);
             }
         }
-        self.rec = Some(Recording { session, game, pid, hwnd: hwnd.0 as isize, process, wait, id, started: Instant::now() });
+        self.rec = Some(Recording { session, game, pid, hwnd: hwnd.0 as isize, process, wait, id, started: Instant::now(), desktop: false, monitor: 0, size: (0, 0) });
         self.sharer.set_gaming(true);
         self.problem = None;
         self.notify(&format!("Recording {}", self.rec.as_ref().unwrap().game.name), &body, false);
         self.update_tooltip();
     }
 
+    /// Desktop mode: records the whole of `monitor`, with every app's sound. `announce` shows
+    /// a notification (not on monitor switches and restarts).
+    fn start_desktop(&mut self, monitor: isize, announce: bool) {
+        let target = Target::Monitor(monitor);
+        let cfg = self.session_config(target, None);
+        crate::log::debug(format_args!("session config: {cfg:?}"));
+        self.next_id += 1;
+        let id = self.next_id;
+        let sink: EventSink = Arc::new(move |e| post_boxed(WM_SESSION_EVENT, (id, e)));
+        let size = target.monitor_size();
+        log(format!("recording the desktop (monitor {}x{})", size.0, size.1));
+        let session = Session::start(cfg, sink);
+        let game = Game { name: DESKTOP.into(), exe: String::new(), title_contains: None };
+        self.rec = Some(Recording { session, game, pid: 0, hwnd: 0, process: HANDLE::default(), wait: HANDLE::default(), id, started: Instant::now(), desktop: true, monitor, size });
+        self.sharer.set_gaming(self.follow.game_in_front);
+        self.problem = None;
+        if announce {
+            let s = &self.settings;
+            self.notify("Recording your desktop", &format!("Press {} to save the last {} seconds of your screen.", s.hotkey, s.replay_seconds), false);
+        }
+        self.update_tooltip();
+    }
+
+    fn session_config(&self, target: Target, game_pid: Option<u32>) -> SessionConfig {
+        let s = &self.settings;
+        SessionConfig {
+            target,
+            fps: s.fps,
+            bitrate: s.bitrate_mbps * 1_000_000,
+            height: s.height,
+            replay_seconds: s.replay_seconds,
+            system_audio: s.system_audio,
+            microphone: s.microphone,
+            system_device: s.system_audio_device.clone(),
+            microphone_device: s.microphone_device.clone(),
+            game_pid,
+            encoder: s.encoder.clone(),
+            codec: s.codec,
+            // Developer mode: recording stats every 10 s instead of every minute.
+            stats_interval: Duration::from_secs(if s.developer_mode { 10 } else { 60 }),
+        }
+    }
+
     fn stop_recording(&mut self, reason: &str) {
         if let Some(r) = self.rec.take() {
-            unsafe {
-                // Blocks until a running callback finishes, so `process` is safe to close.
-                let _ = UnregisterWaitEx(r.wait, Some(INVALID_HANDLE_VALUE));
-                let _ = CloseHandle(r.process);
+            if !r.desktop {
+                unsafe {
+                    // Blocks until a running callback finishes, so `process` is safe to close.
+                    let _ = UnregisterWaitEx(r.wait, Some(INVALID_HANDLE_VALUE));
+                    let _ = CloseHandle(r.process);
+                }
             }
             r.session.stop();
             self.sharer.set_gaming(false);
@@ -919,6 +1140,28 @@ impl App {
                 self.notify(&title, &text, true);
                 if let Some(ui) = &self.ui {
                     ui.toast(&text);
+                }
+            }
+            SessionEvent::CaptureClosed if r.desktop => {
+                log("desktop: the recorded monitor went away");
+                self.restart_desktop("monitor disconnected");
+            }
+            SessionEvent::Failed(e) if r.desktop => {
+                let (monitor, ran) = (r.monitor, r.started.elapsed());
+                log(format!("desktop: recording failed: {e}"));
+                crate::telemetry::track_error("recording", &e);
+                self.stop_recording("failure");
+                // Desktop recording runs for days: only failures in a row (within a minute of
+                // starting) count towards giving up.
+                let streak = if self.failures.0 == 0 && ran < Duration::from_secs(60) { self.failures.1 + 1 } else { 1 };
+                self.failures = (0, streak);
+                if streak <= 2 {
+                    log("restarting recording");
+                    self.start_desktop(monitor, false);
+                } else {
+                    self.notify("Recording stopped", &format!("Desktop: {e}"), true);
+                    self.problem = Some("Desktop recording failed".into());
+                    self.update_tooltip();
                 }
             }
             SessionEvent::CaptureClosed => {
@@ -954,7 +1197,11 @@ impl App {
         }
         self.last_save_request = Some(now);
         let Some(r) = &self.rec else {
-            let why = if self.paused { "Recording is paused." } else { "No game detected. You can add games on the Games page." };
+            let why = match (self.paused, self.settings.desktop_mode) {
+                (true, _) => "Recording is paused.",
+                (_, true) => "Desktop recording isn't running. Check the Home page.",
+                _ => "No game detected. You can add games on the Games page.",
+            };
             return self.notify("Not recording", why, true);
         };
         let Some(clip) = r.session.clip() else {
@@ -984,7 +1231,11 @@ impl App {
     /// Saves the game's current frame as a PNG next to its clips.
     pub(crate) fn save_screenshot(&mut self) {
         let Some(r) = &self.rec else {
-            let why = if self.paused { "Recording is paused." } else { "Screenshots are taken of the game being recorded. No game detected." };
+            let why = match (self.paused, self.settings.desktop_mode) {
+                (true, _) => "Recording is paused.",
+                (_, true) => "Desktop recording isn't running. Check the Home page.",
+                _ => "Screenshots are taken of the game being recorded. No game detected.",
+            };
             return self.notify("Not recording", why, true);
         };
         let frame = r.session.screenshot();
@@ -1170,7 +1421,7 @@ impl App {
             return;
         }
         if self.rec.is_some() {
-            self.update_status = "Updates install when no game is being recorded.".into();
+            self.update_status = if self.settings.desktop_mode { "Pause recording to install the update." } else { "Updates install when no game is being recorded." }.into();
             return self.show_update();
         }
         self.update_busy = true;
@@ -1306,11 +1557,15 @@ impl App {
         }
     }
 
-    /// Pauses recording (the buffer is dropped) or resumes it for the game in front.
+    /// Pauses recording (the buffer is dropped) or resumes it for the game in front (or the desktop).
     pub(crate) fn toggle_pause(&mut self) {
         self.paused = !self.paused;
         if self.paused {
             self.stop_recording("paused");
+        } else if self.settings.desktop_mode {
+            (self.problem, self.failures) = (None, (0, 0));
+            let monitor = self.desktop_reset();
+            self.start_desktop(monitor, true);
         } else {
             self.on_foreground(unsafe { GetForegroundWindow() });
         }
@@ -1324,6 +1579,7 @@ impl App {
                 (_, true, _) => (2, "Resume from Home or the tray".to_string()),
                 (Some(_), ..) => (1, format!("Press {} to clip", self.settings.hotkey)),
                 (None, _, Some(p)) => (3, p.clone()),
+                (None, ..) if self.settings.desktop_mode => (0, "Desktop recording is starting".to_string()),
                 (None, ..) => (0, "Start a game to record".to_string()),
             };
             ui.set_status(kind, &self.status(), &detail, self.rec.as_ref().filter(|_| !self.paused).map(|r| (r.game.name.as_str(), r.started)));
