@@ -14,7 +14,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -80,8 +80,40 @@ pub fn list_devices(source: Source) -> Vec<(String, String)> {
     list().unwrap_or_default()
 }
 
+/// The loudest volume setting, in percent.
+pub const MAX_VOLUME: u32 = 200;
+
+/// A track's volume in percent (100 = as captured), shared with the thread recording it, so a
+/// change is heard in the recording at once.
+pub type Volume = Arc<AtomicU32>;
+
+/// The factor samples are multiplied by at `percent`. Squared, so the percentage is close to how
+/// loud it sounds: 50% is -12 dB, 200% is +12 dB.
+fn gain(percent: u32) -> f32 {
+    let v = percent.min(MAX_VOLUME) as f32 / 100.0;
+    v * v
+}
+
+/// One sample with `gain` applied. A boosted peak is rounded off towards full scale instead of
+/// being cut flat there, which would crackle.
+fn amplify(sample: i16, gain: f32) -> i16 {
+    const KNEE: f32 = 0.8;
+    let y = sample as f32 / 32768.0 * gain;
+    let y = if gain > 1.0 && y.abs() > KNEE { (KNEE + (1.0 - KNEE) * ((y.abs() - KNEE) / (1.0 - KNEE)).tanh()).copysign(y) } else { y };
+    (y * 32768.0).round() as i16 // `as` saturates
+}
+
+/// Applies a volume to interleaved stereo PCM, moving from gain `from` to `to` over its length,
+/// so a change doesn't click.
+fn apply_gain(pcm: &[i16], from: f32, to: f32, out: &mut Vec<i16>) {
+    out.clear();
+    let frames = (pcm.len() / CHANNELS).max(1) as f32;
+    out.extend(pcm.iter().enumerate().map(|(i, &s)| amplify(s, from + (to - from) * ((i / CHANNELS + 1) as f32 / frames).min(1.0))));
+}
+
 /// `device`: endpoint id to record from, or None to follow the Windows default device.
-pub fn spawn(mut source: Source, device: Option<String>, track: usize, t0: i64, replay: Arc<Mutex<Replay>>, stop: Arc<AtomicBool>, events: EventSink) -> std::thread::JoinHandle<()> {
+#[allow(clippy::too_many_arguments)] // started from one place
+pub fn spawn(mut source: Source, device: Option<String>, volume: Volume, track: usize, t0: i64, replay: Arc<Mutex<Replay>>, stop: Arc<AtomicBool>, events: EventSink) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name(format!("audio-{source:?}"))
         .spawn(move || {
@@ -91,25 +123,30 @@ pub fn spawn(mut source: Source, device: Option<String>, track: usize, t0: i64, 
                 Ok(e) => e,
                 Err(e) => return warn(source, format!("AAC encoder unavailable, track disabled: {e}")),
             };
-            let mut feeder = Feeder { encoder, next: 0, t0, out: Vec::new(), track, replay };
+            let max_gap = replay.lock().unwrap().max_seconds() * AUDIO_RATE as i64 + 5 * AUDIO_RATE as i64;
+            let gain = gain(volume.load(Ordering::Relaxed));
+            let mut feeder = Feeder { encoder, next: 0, t0, out: Vec::new(), track, replay, volume, gain, scaled: Vec::new(), max_gap, stop: stop.clone() };
             let mut last_error = String::new();
             while !stop.load(Ordering::Relaxed) {
-                if let Err(e) = capture_device(source, device.as_deref(), &mut feeder, &stop) {
-                    let msg = e.message().to_string();
-                    if let Source::Game(_) = source {
-                        warn(source, format!("game-only capture unavailable ({msg}); recording all sounds instead"));
-                        source = Source::System;
-                        continue;
+                // Ok: Windows has a new default device (or it's time to stop); open that one at once.
+                let Err(e) = capture_device(source, device.as_deref(), &mut feeder, &stop) else {
+                    last_error.clear();
+                    continue;
+                };
+                let msg = e.message().to_string();
+                if let Source::Game(_) = source {
+                    warn(source, format!("game-only capture unavailable ({msg}); recording all sounds instead"));
+                    source = Source::System;
+                    continue;
+                }
+                if msg != last_error {
+                    warn(source, format!("{msg} (retrying; recording silence meanwhile)"));
+                    if source == Source::Microphone
+                        && let Some(why) = mic_problem(&e, device.as_deref())
+                    {
+                        events(SessionEvent::Notice("Microphone not recording".into(), why));
                     }
-                    if msg != last_error {
-                        warn(source, format!("{msg} (retrying; recording silence meanwhile)"));
-                        if source == Source::Microphone
-                            && let Some(why) = mic_problem(&e, device.as_deref())
-                        {
-                            events(SessionEvent::Notice("Microphone not recording".into(), why));
-                        }
-                        last_error = msg;
-                    }
+                    last_error = msg;
                 }
                 // Keep the track continuous while no device is available.
                 let retry = Instant::now() + Duration::from_secs(2);
@@ -330,8 +367,9 @@ pub fn mic_users(device: Option<&str>) -> Vec<String> {
 }
 
 /// Microphone test: reports the input level (peak, 0..1) about 20 times a second until
-/// `stop`. Returns why the microphone could not be opened, if it could not.
-pub fn meter(device: Option<String>, stop: Arc<AtomicBool>, level: impl Fn(f32)) -> std::result::Result<(), String> {
+/// `stop`, as loud as `volume` makes it in a recording. Returns why the microphone could not be
+/// opened, if it could not.
+pub fn meter(device: Option<String>, volume: Volume, stop: Arc<AtomicBool>, level: impl Fn(f32)) -> std::result::Result<(), String> {
     let run = || -> Result<()> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -359,6 +397,7 @@ pub fn meter(device: Option<String>, stop: Arc<AtomicBool>, level: impl Fn(f32))
                     }
                     capture.ReleaseBuffer(frames)?;
                 }
+                let peak = amplify(peak.min(i16::MAX as i32) as i16, gain(volume.load(Ordering::Relaxed)));
                 level(peak as f32 / 32768.0);
             }
             Ok(())
@@ -404,6 +443,14 @@ struct Feeder {
     out: Vec<Packet>,
     track: usize,
     replay: Arc<Mutex<Replay>>,
+    volume: Volume,
+    /// The gain the last samples got.
+    gain: f32,
+    /// Reused for samples with the volume applied.
+    scaled: Vec<i16>,
+    /// The longest gap (in samples) filled with silence; see [`Feeder::silence`].
+    max_gap: i64,
+    stop: Arc<AtomicBool>,
 }
 
 impl Feeder {
@@ -411,7 +458,17 @@ impl Feeder {
     fn feed(&mut self, at: i64, pcm: &[i16]) -> Result<()> {
         let (silence, skip) = align(self.next, at);
         self.silence(silence)?;
-        self.encode(&pcm[(skip * CHANNELS).min(pcm.len())..])
+        let pcm = &pcm[(skip * CHANNELS).min(pcm.len())..];
+        let (from, to) = (self.gain, gain(self.volume.load(Ordering::Relaxed)));
+        self.gain = to;
+        if (from, to) == (1.0, 1.0) {
+            return self.encode(pcm); // 100%: exactly what was captured
+        }
+        let mut scaled = std::mem::take(&mut self.scaled);
+        apply_gain(pcm, from, to, &mut scaled);
+        let result = self.encode(&scaled);
+        self.scaled = scaled;
+        result
     }
 
     /// Generates silence up to shortly before "now" if no audio has arrived.
@@ -423,11 +480,17 @@ impl Feeder {
         }
     }
 
-    fn silence(&mut self, frames: i64) -> Result<()> {
+    /// Fills a gap. One longer than the replay buffer (the PC slept for hours) is skipped except
+    /// for its end: encoding all of it would take minutes, and nothing before it is kept.
+    fn silence(&mut self, mut frames: i64) -> Result<()> {
+        if frames > self.max_gap {
+            self.next += frames - self.max_gap;
+            frames = self.max_gap;
+        }
         static ZEROS: [i16; AUDIO_RATE as usize / 10 * CHANNELS] = [0; AUDIO_RATE as usize / 10 * CHANNELS];
         let zeros = &ZEROS;
         let mut left = frames as usize * CHANNELS;
-        while left > 0 {
+        while left > 0 && !self.stop.load(Ordering::Relaxed) {
             let n = left.min(zeros.len());
             self.encode(&zeros[..n])?;
             left -= n;
@@ -539,6 +602,92 @@ mod tests {
         assert_eq!(align(48_000, 48_000 - MAX_DRIFT), (0, 0));
         assert_eq!(align(48_000, 52_800), (4_800, 0), "100 ms gap is filled with silence");
         assert_eq!(align(48_000, 43_200), (0, 4_800), "100 ms ahead drops the overlap");
+    }
+
+    #[test]
+    fn volume_scales_and_never_clips_hard() {
+        assert_eq!((gain(100), gain(0), gain(50), gain(200)), (1.0, 0.0, 0.25, 4.0));
+        assert_eq!(gain(5000), 4.0, "limited to the loudest setting");
+        for s in [i16::MIN, -20_000, -1, 0, 1, 12_345, i16::MAX] {
+            assert_eq!(amplify(s, 1.0), s, "100% changes nothing");
+            assert_eq!(amplify(s, 0.0), 0);
+        }
+        assert_eq!(amplify(8_000, 0.25), 2_000);
+        assert_eq!(amplify(2_000, 4.0), 8_000, "a quiet sound gets the whole boost");
+        // Loud sounds stay in order below full scale instead of all becoming the maximum.
+        let loud: Vec<i16> = [6_000, 7_000, 8_000, 9_000].iter().map(|&s| amplify(s, 4.0)).collect();
+        assert!(loud.windows(2).all(|w| w[0] < w[1]) && loud[3] < i16::MAX, "{loud:?}");
+        assert_eq!(amplify(-9_000, 4.0), -loud[3], "both directions alike");
+
+        // A change fades in over the packet, equally on both channels.
+        let mut out = Vec::new();
+        apply_gain(&[1_000; 480 * CHANNELS], 1.0, 4.0, &mut out);
+        assert_eq!(out.len(), 480 * CHANNELS);
+        assert!(out.chunks(2).all(|f| f[0] == f[1]) && out.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < 20));
+        assert_eq!((out[0], out[959]), (1_006, 4_000));
+    }
+
+    fn feeder(percent: u32, max_gap: i64) -> Feeder {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+        }
+        Feeder {
+            encoder: AacEncoder::new().unwrap(),
+            next: 0,
+            t0: 0,
+            out: Vec::new(),
+            track: 0,
+            replay: Arc::new(Mutex::new(Replay::new(30, 1))),
+            volume: Arc::new(AtomicU32::new(percent)),
+            gain: gain(percent),
+            scaled: Vec::new(),
+            max_gap,
+            stop: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn volume_changes_apply_while_recording() {
+        let mut f = feeder(50, AUDIO_RATE as i64);
+        f.feed(0, &[8_000; 480 * CHANNELS]).unwrap();
+        assert!(f.scaled.iter().all(|&s| s == 2_000));
+        f.volume.store(0, Ordering::Relaxed);
+        f.feed(480, &[8_000; 480 * CHANNELS]).unwrap();
+        assert_eq!(f.scaled.last(), Some(&0), "faded out");
+        f.feed(960, &[8_000; 480 * CHANNELS]).unwrap();
+        assert!(f.scaled.iter().all(|&s| s == 0));
+        assert_eq!(f.next, 1_440, "the volume never changes the length");
+    }
+
+    /// The PC slept for 8 hours: only the end of the gap is encoded, and sound carries on at the
+    /// right time.
+    #[test]
+    fn long_gaps_are_skipped_not_encoded() {
+        let rate = AUDIO_RATE as i64;
+        let mut f = feeder(100, 65 * rate);
+        let packet = [1_000; 480 * CHANNELS];
+        for i in 0..100 {
+            f.feed(i * 480, &packet).unwrap();
+        }
+        let wake = 8 * 3600 * rate;
+        let started = Instant::now();
+        for i in 0..100 {
+            f.feed(wake + i * 480, &packet).unwrap();
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "took {:?}", started.elapsed());
+        assert_eq!(f.next, wake + 48_000);
+        // What the replay keeps ends at the present, in unbroken AAC frames.
+        let pts: Vec<i64> = {
+            let mut r = f.replay.lock().unwrap();
+            r.push_video(Packet { pts: (8 * 3600 - 20) * 10_000_000, keyframe: true, data: vec![0].into() });
+            r.clip().unwrap().audio[0].iter().map(|p| p.pts).collect()
+        };
+        assert!((970..=985).contains(&pts.len()), "21 s of sound: {} frames", pts.len());
+        assert!(pts.windows(2).all(|w| (w[1] - w[0] - 213_333).abs() <= 2), "no hole");
+        let end = *pts.last().unwrap() - (8 * 3600 + 1) * 10_000_000;
+        assert!((-1_000_000..0).contains(&end), "ends at the present ({end})");
+        println!("{} AAC frames kept, {:?}", pts.len(), started.elapsed());
     }
 
     /// Captures 2 s of what process CLIPZERO_TEST_PID plays and prints the strength of a 440 Hz and

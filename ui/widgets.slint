@@ -439,6 +439,83 @@ export component SearchBox inherits Rectangle {
 }
 
 // One labelled row of a settings card.
+// 0% to 200% in steps of 5, with a mark at 100% (unchanged). Arrow keys move it by a step.
+export component VolumeSlider inherits Rectangle {
+    in-out property <int> value: 100;
+    in property <bool> enabled: true;
+    in property <string> label;
+    // On every step while dragging, then once when the mouse or key lets go.
+    callback moved(int);
+    callback released();
+    property <float> part: clamp(value / 200, 0, 1);
+    width: 300px;
+    height: 34px;
+    horizontal-stretch: 0;
+    opacity: enabled ? 1 : 0.4;
+    accessible-role: slider;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-value: value;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 200;
+    accessible-value-step: 5;
+    accessible-action-increment => { step(5); }
+    accessible-action-decrement => { step(-5); }
+    accessible-action-set-value(v) => { step(round(v.to-float()) - value); }
+    function set(v: int) {
+        if (enabled && clamp(v, 0, 200) != value) { value = clamp(v, 0, 200); moved(value); }
+    }
+    function step(by: int) {
+        if (!enabled) { return; }
+        set(value + by);
+        released();
+    }
+    forward-focus: focus;
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == Key.LeftArrow || e.text == Key.DownArrow) { root.step(-5); return accept; }
+            if (e.text == Key.RightArrow || e.text == Key.UpArrow) { root.step(5); return accept; }
+            if (e.text == Key.Home) { root.step(-200); return accept; }
+            if (e.text == Key.End) { root.step(200); return accept; }
+            reject
+        }
+    }
+    bar := Rectangle {
+        x: 8px;
+        width: root.width - 72px;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.track;
+        Rectangle { x: 0; width: parent.width * root.part; border-radius: 2px; background: Theme.accent; }
+    }
+    // The 100% mark.
+    Rectangle { x: bar.x + bar.width / 2 - 1px; width: 2px; height: 12px; background: root.value > 100 ? Theme.accent : Theme.track; }
+    Rectangle {
+        x: bar.x + bar.width * root.part - self.width / 2;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: touch.pressed || touch.has-hover ? Theme.accent-hover : Theme.accent;
+        border-width: focus.has-focus ? 2px : 0px;
+        border-color: Theme.text;
+    }
+    Text { x: root.width - self.width; width: 48px; text: root.value + "%"; color: Theme.muted; font-size: 13px; horizontal-alignment: right; vertical-alignment: center; }
+    touch := TouchArea {
+        x: 0;
+        width: bar.width + 16px;
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        function follow() { root.set(round((self.mouse-x - 8px) / bar.width * 40) * 5); }
+        pointer-event(e) => {
+            if (e.button != PointerEventButton.left) { return; }
+            if (e.kind == PointerEventKind.down) { focus.focus(); self.follow(); }
+            if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) { root.released(); }
+        }
+        moved => { self.follow(); }
+    }
+}
+
 export component SettingRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> hint;

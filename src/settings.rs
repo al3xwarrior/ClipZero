@@ -82,6 +82,9 @@ pub struct Settings {
     /// Audio endpoint ids; null follows the Windows default device.
     pub system_audio_device: Option<String>,
     pub microphone_device: Option<String>,
+    /// How loud each track is recorded, in percent (100 = as captured, at most 200).
+    pub system_volume: u32,
+    pub microphone_volume: u32,
     /// Global hotkey that saves a clip, e.g. "F8", "Alt+F10", "Ctrl+Shift+S".
     pub hotkey: String,
     /// Global hotkey that saves a screenshot of the game being recorded.
@@ -158,6 +161,8 @@ impl Default for Settings {
             microphone: true,
             system_audio_device: None,
             microphone_device: None,
+            system_volume: 100,
+            microphone_volume: 100,
             hotkey: "F8".into(),
             screenshot_hotkey: "F7".into(),
             clips_dir: videos_dir().join("ClipZero"),
@@ -261,6 +266,8 @@ impl Settings {
         self.fps = self.fps.clamp(10, 240);
         self.bitrate_mbps = self.bitrate_mbps.clamp(1, 150);
         self.replay_seconds = self.replay_seconds.clamp(5, (MAX_BUFFER_MBIT / self.bitrate_mbps).min(1800));
+        self.system_volume = self.system_volume.min(crate::audio::MAX_VOLUME);
+        self.microphone_volume = self.microphone_volume.min(crate::audio::MAX_VOLUME);
         self.height = self.height.map(|h| h.clamp(240, 4320));
         self
     }
@@ -277,6 +284,8 @@ mod tests {
         let (s, err) = Settings::load_from(&path);
         assert!(err.is_none());
         assert_eq!((s.fps, s.hotkey.as_str(), s.replay_seconds), (240, "Alt+F10", 30));
+        assert_eq!((s.system_volume, s.microphone_volume), (100, 100), "files from before the volumes keep their sound");
+        assert_eq!(Settings { system_volume: 0, microphone_volume: 900, ..Default::default() }.sanitized().microphone_volume, 200);
         assert_eq!(s.custom_games[0].exe, "mygame.exe");
         assert!(!s.desktop_mode, "desktop mode is off unless turned on");
         s.save_to(&path).unwrap();

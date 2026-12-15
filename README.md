@@ -125,7 +125,7 @@ The window has four pages, plus the player:
 - **Settings**, in categories picked from the grid at the top:
   - *Recording & Audio*: resolution, frame rate, clip length, bitrate, encoder, video format
     (H.264, or HEVC/AV1 when the PC can encode and play them: same quality in about 40% smaller
-    files), capture mode, audio tracks and devices, game sounds only (leaves voice chat and music
+    files), capture mode, audio tracks and devices, the volume of each track, game sounds only (leaves voice chat and music
     out), and a microphone test.
   - *Sharing*: default size and mode, preparing new clips in the background, waiting while
     gaming, how long compressed copies are kept.
@@ -178,15 +178,15 @@ ClipZero is not running:
 | `encoder` | `"auto"` | Or part of the hardware encoder's name: `"NVIDIA"`, `"AMD"`, `"Quick Sync"` |
 | `codec` | `"h264"` | `"hevc"` or `"av1"`: recorded at 60% of `bitrate_mbps`; falls back to H.264 if the GPU can't |
 | `capture` | `"window"` | `"window"` records only the game window; `"monitor"` the whole screen |
-| `system_audio` / `microphone` | `true` / `false` | Separate audio tracks in the clip |
+| `system_audio` / `microphone` | `true` | Separate audio tracks in the clip |
 | `system_audio_device` / `microphone_device` | `null` | Audio endpoint id; `null` follows the Windows default |
+| `system_volume` / `microphone_volume` | `100` | How loud each track is recorded, in percent (0–200) |
 | `game_audio_only` | `false` | Game track records only the game's process tree (Windows 10 2004+; else everything) |
 | `hotkey` | `"F8"` | e.g. `"Alt+F10"`, `"Ctrl+Shift+S"` |
 | `screenshot_hotkey` | `"F7"` | Saves a PNG of the recorded game next to its clips |
 | `clips_dir` | `Videos\ClipZero` | Where clips are saved |
 | `launch_on_startup` | `false` | Start with Windows (also in the tray menu) |
 | `notifications` | `true` | Errors are always shown |
-| `detect_games` | `true` | Turn automatic recording off |
 | `custom_games` | `[]` | Games to add, e.g. `[{"name": "My Game", "exe": "mygame.exe"}]` |
 | `excluded_games` | `[]` | Executables never to record, e.g. `["javaw.exe"]` |
 | `providers` | `[]` | Storage providers (edit them on the Storage page; secrets are not stored here) |
@@ -195,7 +195,7 @@ ClipZero is not running:
 | `telemetry` | `true` | Anonymous usage statistics (Settings › About; see [Privacy](#privacy-and-usage-statistics)) |
 
 The built-in game list is [src/games.json](src/games.json); additions welcome.
-Recording changes apply from the next game session; everything else applies immediately.
+Recording changes apply from the next game session (volumes at once); everything else applies immediately.
 
 The clip library index (`%APPDATA%\ClipZero\library.db`, SQLite) is only a
 cache: the clips folder is the source of truth (the upload queue is in

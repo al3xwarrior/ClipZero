@@ -383,6 +383,9 @@ fn read_moov(file: &mut File) -> std::io::Result<(u64, Vec<u8>)> {
         } else if size == 0 {
             size = len - at;
         }
+        if size > len - at {
+            break; // cut short or damaged: never allocate what the box claims
+        }
         if &h[4..8] == b"moov" {
             let mut moov = vec![0; size as usize];
             file.seek(SeekFrom::Start(at))?;

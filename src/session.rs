@@ -12,7 +12,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread::JoinHandle,
@@ -56,6 +56,9 @@ pub struct SessionConfig {
     /// Endpoint ids; None follows the Windows default device.
     pub system_device: Option<String>,
     pub microphone_device: Option<String>,
+    /// Volumes in percent (100 = as captured); see [`Session::set_volumes`].
+    pub system_volume: u32,
+    pub microphone_volume: u32,
     /// Record only this process's sounds on the game audio track (falls back to the device).
     pub game_pid: Option<u32>,
     pub encoder: String,
@@ -90,26 +93,30 @@ pub struct Session {
     stop: Arc<AtomicBool>,
     shot: ShotRequest,
     retarget: Retarget,
+    system_volume: audio::Volume,
+    microphone_volume: audio::Volume,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Session {
     pub fn start(cfg: SessionConfig, events: EventSink) -> Self {
         let (t0, start) = (now_100ns(), Instant::now());
-        let sources: Vec<(audio::Source, Option<String>)> = [
-            (cfg.system_audio, cfg.game_pid.map_or(audio::Source::System, audio::Source::Game), cfg.system_device.clone()),
-            (cfg.microphone, audio::Source::Microphone, cfg.microphone_device.clone()),
+        let system_volume = audio::Volume::new(AtomicU32::new(cfg.system_volume));
+        let microphone_volume = audio::Volume::new(AtomicU32::new(cfg.microphone_volume));
+        let sources: Vec<(audio::Source, Option<String>, audio::Volume)> = [
+            (cfg.system_audio, cfg.game_pid.map_or(audio::Source::System, audio::Source::Game), cfg.system_device.clone(), system_volume.clone()),
+            (cfg.microphone, audio::Source::Microphone, cfg.microphone_device.clone(), microphone_volume.clone()),
         ]
         .into_iter()
         .filter(|(on, ..)| *on)
-        .map(|(_, s, d)| (s, d))
+        .map(|(_, s, d, v)| (s, d, v))
         .collect();
         let replay = Arc::new(Mutex::new(Replay::new(cfg.replay_seconds, sources.len())));
         let stop = Arc::new(AtomicBool::new(false));
 
         let mut threads = Vec::new();
-        for (track, (source, device)) in sources.into_iter().enumerate() {
-            threads.push(audio::spawn(source, device, track, t0, replay.clone(), stop.clone(), events.clone()));
+        for (track, (source, device, volume)) in sources.into_iter().enumerate() {
+            threads.push(audio::spawn(source, device, volume, track, t0, replay.clone(), stop.clone(), events.clone()));
         }
         let shot = ShotRequest::default();
         let retarget = Retarget::default();
@@ -125,7 +132,7 @@ impl Session {
                 })
                 .expect("spawn video thread"),
         );
-        Self { replay, stop, shot, retarget, threads }
+        Self { replay, stop, shot, retarget, system_volume, microphone_volume, threads }
     }
 
     /// Captures `target` from now on, keeping the encoder and the replay buffer. The output
@@ -133,6 +140,12 @@ impl Session {
     /// between targets of the same size and start a new session otherwise.
     pub fn retarget(&self, target: Target) {
         *self.retarget.lock().unwrap() = Some(target);
+    }
+
+    /// Changes how loud the two tracks are recorded from now on, in percent.
+    pub fn set_volumes(&self, system: u32, microphone: u32) {
+        self.system_volume.store(system, Ordering::Relaxed);
+        self.microphone_volume.store(microphone, Ordering::Relaxed);
     }
 
     /// Asks the video thread for the latest captured frame (at capture size, not scaled).
@@ -325,6 +338,8 @@ mod tests {
             microphone: false,
             system_device: None,
             microphone_device: None,
+            system_volume: 100,
+            microphone_volume: 100,
             game_pid: None,
             encoder: "auto".into(),
             codec: Codec::H264,

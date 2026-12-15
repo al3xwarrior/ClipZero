@@ -86,6 +86,11 @@ impl Replay {
         }
     }
 
+    /// The most seconds it ever holds (the hard bound in [`Self::push_video`]).
+    pub fn max_seconds(&self) -> i64 {
+        2 * self.duration / 10_000_000
+    }
+
     /// Bytes of compressed data currently held.
     pub fn bytes(&self) -> usize {
         self.bytes

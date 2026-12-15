@@ -135,7 +135,8 @@ fn game_for(root: &Path, clip: &Path) -> Option<String> {
 fn name_game(stem: &str) -> Option<String> {
     let mut s = stem;
     for prefix in ["MedalTV", "Replay_", "Replay ", "Replay", "Recording_", "Clip_"] {
-        if s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        // get(): a name in another script can have a character across the prefix's length.
+        if s.len() > prefix.len() && s.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
             s = &s[prefix.len()..];
         }
     }
@@ -221,6 +222,7 @@ mod tests {
         assert_eq!(game_for(&videos.join("Captures"), &videos.join(r"Captures\Minecraft 2024-01-31 18-20-05.mp4")).as_deref(), Some("Minecraft"));
         assert_eq!(game_for(videos, &videos.join(r"Apex Legends\Apex Legends 2024.01.31 - 18.20.05.02.DVR.mp4")).as_deref(), Some("Apex Legends"));
         assert_eq!(game_for(&videos.join("Radeon ReLive"), &videos.join(r"Radeon ReLive\Replay_2024.01.31-18.20.mp4")), None);
+        assert_eq!(name_game("原神原神 2024-01-31").as_deref(), Some("原神原神"), "names in other scripts");
         assert!(nvidia_name("apex legends 2024.01.31 - 18.20.05.02.dvr.mp4"));
         assert!(!nvidia_name("2025-09-09 21-39-15.mp4"));
     }

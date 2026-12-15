@@ -277,6 +277,7 @@ fn cursor_monitor() -> isize {
 }
 
 /// The settings a running session was started with: a change restarts desktop recording.
+/// The volumes are not among them: they change while it records.
 fn session_settings(s: &Settings) -> impl PartialEq + use<> {
     (s.fps, s.bitrate_mbps, s.height, s.replay_seconds, s.encoder.clone(), s.codec, s.system_audio, s.microphone, s.system_audio_device.clone(), s.microphone_device.clone())
 }
@@ -582,8 +583,12 @@ fn wide_copy(dst: &mut [u16], s: &str) {
     }
 }
 
+/// A game's name as its clips folder. Windows drops dots and spaces at the end of a folder's name
+/// ("R.E.P.O."), so they go here too: the library would otherwise know the folder by another name.
 pub(crate) fn sanitize(name: &str) -> String {
-    name.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect::<String>().trim().to_string()
+    let s: String = name.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
+    let s = s.trim_start().trim_end_matches(['.', ' ']);
+    if s.is_empty() { "Game".into() } else { s.into() }
 }
 
 pub(crate) fn open_in_explorer(path: &Path, select: bool) {
@@ -721,6 +726,7 @@ impl App {
         }
         let accent_changed = new.accent != self.settings.accent;
         self.settings = new;
+        self.set_volumes(self.settings.system_volume, self.settings.microphone_volume);
         if accent_changed {
             self.set_tray_icons();
         }
@@ -769,6 +775,17 @@ impl App {
         }
         if self.rec.is_none() {
             self.on_foreground(unsafe { GetForegroundWindow() });
+        }
+    }
+
+    /// Applies volumes (percent) to the recording and the microphone test at once, without saving
+    /// them: called for every step while a slider is dragged.
+    pub(crate) fn set_volumes(&self, system: u32, microphone: u32) {
+        if let Some(r) = &self.rec {
+            r.session.set_volumes(system, microphone);
+        }
+        if let Some(ui) = &self.ui {
+            ui.mic_volume.store(microphone, Ordering::Relaxed);
         }
     }
 
@@ -1098,6 +1115,8 @@ impl App {
             microphone: s.microphone,
             system_device: s.system_audio_device.clone(),
             microphone_device: s.microphone_device.clone(),
+            system_volume: s.system_volume,
+            microphone_volume: s.microphone_volume,
             game_pid,
             encoder: s.encoder.clone(),
             codec: s.codec,
@@ -1628,5 +1647,22 @@ impl App {
             let _ = DestroyIcon(self.large_icon);
         }
         log("ClipZero exited");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize;
+
+    #[test]
+    fn folder_names_match_what_windows_creates() {
+        assert_eq!(sanitize("R.E.P.O."), "R.E.P.O");
+        assert_eq!(sanitize(" Halo: Reach "), "Halo_ Reach");
+        assert_eq!(sanitize("..."), "Game");
+        let dir = std::env::temp_dir().join(format!("clipzero_names_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(sanitize("R.E.P.O."))).unwrap();
+        let made = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().file_name();
+        assert_eq!(made.to_string_lossy(), sanitize("R.E.P.O."));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

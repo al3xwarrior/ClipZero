@@ -332,7 +332,10 @@ fn leftover_deletes(dir: &Path) -> Vec<PathBuf> {
     for d in std::iter::once(dir.to_path_buf()).chain(std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.path().is_dir()).map(|e| e.path())) {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let p = e.path();
-            if p.extension().is_some_and(|x| x == PENDING) && p.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase().ends_with(".mp4")) {
+            if p.extension().is_some_and(|x| x == PENDING) && p.file_stem().is_some_and(|s| {
+                let s = s.to_string_lossy().to_lowercase();
+                s.ends_with(".mp4") || s.ends_with(".png")
+            }) {
                 out.push(p.with_extension(""));
             }
         }
@@ -487,6 +490,13 @@ mod tests {
         undo_delete(&renamed).unwrap();
         assert_eq!(index.sync(&clips).unwrap().len(), 1);
         assert!(leftover_deletes(&clips).is_empty());
+        // Screenshots too.
+        let shot = renamed.with_extension("png");
+        std::fs::write(&shot, b"png").unwrap();
+        stage_delete(&shot).unwrap();
+        assert_eq!(leftover_deletes(&clips), vec![shot.clone()]);
+        undo_delete(&shot).unwrap();
+        std::fs::remove_file(&shot).unwrap();
 
         // Stars survive a rename.
         index.set_favorite(std::slice::from_ref(&renamed), true).unwrap();

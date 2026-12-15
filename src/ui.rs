@@ -10,7 +10,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -125,6 +125,8 @@ pub struct Ui {
     zoom: f32,
     /// Stops the running microphone test.
     mic_test_stop: Option<Arc<AtomicBool>>,
+    /// The microphone volume the test applies, so its bar shows what a recording gets.
+    pub(crate) mic_volume: audio::Volume,
     /// Keeps Clock.now current, for "5 minutes ago" on the cards.
     now_timer: Timer,
     /// Ends the highlight of a just-saved clip.
@@ -215,6 +217,7 @@ impl Ui {
                 a.set_settings(new);
             })
         });
+        window.on_volumes_changed(|system, microphone| with_app(move |a| a.set_volumes(system.max(0) as u32, microphone.max(0) as u32)));
         window.on_hotkey_for_key(|text, ctrl, alt, shift, win| hotkey_for_key(&text, ctrl, alt, shift, win).into());
         window.on_hotkey_capturing(|on| with_app(move |a| if on { a.suspend_hotkey() } else { a.apply_settings() }));
         window.on_game_toggled(|i, on| {
@@ -628,6 +631,7 @@ impl Ui {
             import_rows: Rc::new(VecModel::default()),
             zoom: settings.zoom,
             mic_test_stop: None,
+            mic_volume: Arc::new(AtomicU32::new(100)),
             now_timer: Timer::default(),
             fresh_timer: Timer::default(),
             preview: Preview::default(),
@@ -992,10 +996,11 @@ impl Ui {
         let stop = Arc::new(AtomicBool::new(false));
         self.mic_test_stop = Some(stop.clone());
         let weak = self.window.as_weak();
+        let volume = self.mic_volume.clone();
         std::thread::spawn(move || {
             let w = weak.clone();
             let s = stop.clone();
-            let result = audio::meter(device, stop, move |level| {
+            let result = audio::meter(device, volume, stop, move |level| {
                 let w = w.clone();
                 let s = s.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -1451,6 +1456,7 @@ impl Ui {
 
     /// Fills every settings control from `s`.
     pub fn load_settings(&mut self, s: &Settings) {
+        self.mic_volume.store(s.microphone_volume, Ordering::Relaxed);
         let fps_labels = |v: &u32| format!("{v} FPS");
         let length_label = |v: &u32| match v {
             v if v % 60 == 0 => format!("{} minute{}", v / 60, if *v == 60 { "" } else { "s" }),
@@ -1531,6 +1537,8 @@ impl Ui {
             system_device: c.system_device.index(&s.system_audio_device),
             microphone: s.microphone,
             microphone_device: c.microphone_device.index(&s.microphone_device),
+            system_volume: s.system_volume as i32,
+            microphone_volume: s.microphone_volume as i32,
             hotkey: s.hotkey.clone().into(),
             screenshot_hotkey: s.screenshot_hotkey.clone().into(),
 
@@ -1622,6 +1630,8 @@ impl Ui {
             system_audio_device: c.system_device.value(u.system_device).unwrap_or_else(|| base.system_audio_device.clone()),
             microphone: u.microphone,
             microphone_device: c.microphone_device.value(u.microphone_device).unwrap_or_else(|| base.microphone_device.clone()),
+            system_volume: u.system_volume.max(0) as u32,
+            microphone_volume: u.microphone_volume.max(0) as u32,
             hotkey: u.hotkey.to_string(),
             screenshot_hotkey: u.screenshot_hotkey.to_string(),
             launch_on_startup: u.startup,
@@ -1770,7 +1780,10 @@ impl ThumbCache {
     }
     /// The game's icon (loaded on demand), or an empty image if none is known yet.
     fn game_icon(&self, game: &str) -> Image {
-        let path = self.game_paths.borrow().get(game).cloned();
+        // Clips know their game by its folder, which can't have every character ("Halo: Reach").
+        let paths = self.game_paths.borrow();
+        let path = paths.get(game).or_else(|| paths.iter().find(|(name, _)| crate::app::sanitize(name) == game).map(|(_, p)| p)).cloned();
+        drop(paths);
         path.map_or_else(Image::default, |p| self.get(&p))
     }
     fn get(&self, path: &Path) -> Image {

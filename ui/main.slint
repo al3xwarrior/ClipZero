@@ -1,4 +1,4 @@
-import { Theme, Icons, Icon, Card, CardTitle, Button, IconButton, Switch, Dropdown, SearchBox, SettingRow, GameIcon, PageTransition, TipLayer, Tip, TipTimer } from "widgets.slint";
+import { Theme, Icons, Icon, Card, CardTitle, Button, IconButton, Switch, Dropdown, VolumeSlider, SearchBox, SettingRow, GameIcon, PageTransition, TipLayer, Tip, TipTimer } from "widgets.slint";
 import { ClipData, ClipRow, ClipActions, ClipGrid, Clock } from "clips.slint";
 import { PlayerPage, PlayerTrack, Detail } from "player.slint";
 import { StoragePage, ProviderDialog, GameUsage, ProviderRow, UploadRow, ProviderForm } from "storage.slint";
@@ -58,6 +58,9 @@ export struct UiSettings {
     system-device: int,
     microphone: bool,
     microphone-device: int,
+    // How loud each track is recorded, in percent.
+    system-volume: int,
+    microphone-volume: int,
     hotkey: string,
     screenshot-hotkey: string,
 
@@ -552,6 +555,8 @@ export component MainWindow inherits Window {
     callback selection-copy();
     callback selection-favorite();
     callback settings-changed();
+    // While a volume slider moves: (desktop audio, microphone) in percent, not saved yet.
+    callback volumes-changed(int, int);
     // Returns the hotkey for a key press, or "" if it cannot be a hotkey.
     pure callback hotkey-for-key(string, bool, bool, bool, bool) -> string;
     callback hotkey-capturing(bool);
@@ -1008,6 +1013,11 @@ export component MainWindow inherits Window {
                                         Dropdown { enabled: root.settings.system-audio; label: "Output device"; options: root.output-devices; current-index: root.settings.system-device; selected(i) => { root.settings.system-device = i; root.settings-changed(); } }
                                     }
                                     SettingRow {
+                                        label: "Desktop audio volume";
+                                        hint: "How loud games and other sounds are in your clips. Applies right away, even while recording.";
+                                        VolumeSlider { enabled: root.settings.system-audio; label: "Desktop audio volume"; value: root.settings.system-volume; moved(v) => { root.settings.system-volume = v; root.volumes-changed(root.settings.system-volume, root.settings.microphone-volume); } released => { root.settings-changed(); } }
+                                    }
+                                    SettingRow {
                                         label: "Record microphone";
                                         hint: "On a separate track, so it can be muted later.";
                                         Switch { y: (parent.height - self.height) / 2; label: "Record microphone"; checked: root.settings.microphone; toggled(on) => { root.settings.microphone = on; root.settings-changed(); } }
@@ -1015,6 +1025,11 @@ export component MainWindow inherits Window {
                                     SettingRow {
                                         label: "Microphone";
                                         Dropdown { enabled: root.settings.microphone; label: "Microphone"; options: root.input-devices; current-index: root.settings.microphone-device; selected(i) => { root.settings.microphone-device = i; root.settings-changed(); if (root.mic-testing) { root.mic-test(true); } } }
+                                    }
+                                    SettingRow {
+                                        label: "Microphone volume";
+                                        hint: "How loud your voice is in your clips. Use the test below to set it.";
+                                        VolumeSlider { enabled: root.settings.microphone; label: "Microphone volume"; value: root.settings.microphone-volume; moved(v) => { root.settings.microphone-volume = v; root.volumes-changed(root.settings.system-volume, root.settings.microphone-volume); } released => { root.settings-changed(); } }
                                     }
                                     SettingRow {
                                         label: "Test microphone";
